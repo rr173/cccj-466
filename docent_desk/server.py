@@ -20,11 +20,14 @@ import datetime
 import json
 import re
 import sqlite3
+import sys
 import threading
 import traceback
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
+
+sys.setrecursionlimit(10000)
 
 LOCK = threading.RLock()   # 全局串行化: 任何时刻只有一个请求在读写库
 DB = None                  # sqlite3 连接, main() 中初始化
@@ -71,6 +74,33 @@ CREATE TABLE IF NOT EXISTS events (                 -- 全局事件日志: seq �
   type TEXT NOT NULL,
   payload_json TEXT NOT NULL,
   created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS reservations (           -- 团体预约(同一运营日)
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  booking_no TEXT UNIQUE,                           -- 预约号 BK-0001, 老师凭此查询(插入后回填)
+  teacher TEXT NOT NULL,                            -- 带队老师
+  group_name TEXT,                                  -- 学校/团名(可选)
+  status TEXT NOT NULL DEFAULT 'pending',           -- pending(待安排)|confirmed(已确认)|completed|cancelled|closed
+  created_seq INTEGER,
+  created_at TEXT NOT NULL,
+  cancelled_at TEXT, cancel_reason TEXT,
+  closed_at TEXT);
+CREATE TABLE IF NOT EXISTS reservation_stations (   -- 一次预约按时间排列的各站
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  reservation_id INTEGER NOT NULL REFERENCES reservations(id),
+  ord INTEGER NOT NULL,                             -- 时间顺序(0 起)
+  name TEXT,                                        -- 站名(可选)
+  floor TEXT NOT NULL, zone TEXT NOT NULL,          -- 本站固定展区(承诺项)
+  slot TEXT NOT NULL,                               -- 原始 HH:MM-HH:MM 时段(承诺项)
+  start_min INTEGER NOT NULL, end_min INTEGER NOT NULL,
+  items_json TEXT NOT NULL,                         -- 本站同一展区同一时段的动作组
+  candidates_json TEXT NOT NULL,                    -- 可到岗候选人志愿者名单
+  status TEXT NOT NULL DEFAULT 'waiting',           -- waiting(未办)|done(已办)|cancelled|terminated
+  plan_volunteer TEXT, plan_grant_id INTEGER, plan_root_id INTEGER,  -- 当前排班(可重排)
+  volunteer TEXT, grant_id INTEGER, receipt_id INTEGER,             -- 实际到站确认
+  confirmed_at TEXT, confirm_seq INTEGER,
+  UNIQUE(reservation_id, ord));
+CREATE INDEX IF NOT EXISTS idx_stations_res ON reservation_stations(reservation_id);
+CREATE INDEX IF NOT EXISTS idx_stations_status ON reservation_stations(status);
 """
 
 # ---------------------------------------------------------------- 基础工具
@@ -287,6 +317,7 @@ def op_create_grant(body):
     if not isinstance(total, int) or isinstance(total, bool) or total < 0:
         raise ApiError(400, "bad_count", "total_count 必须是非负整数")
     items = norm_items(body.get("scope"))
+    priority_ids = confirmed_reservation_ids()   # 操作前已确认预约优先
     with tx():
         bad = [t for t in items if not DB.execute(
             "SELECT 1 FROM catalog WHERE floor=? AND zone=? AND action=? AND slot=?", t).fetchone()]
@@ -305,7 +336,9 @@ def op_create_grant(body):
         seq = log_event("grant_created", {
             "grant_id": gid, "grantor": grantor, "grantee": grantee,
             "delegable": delegable, "total_count": total, "scope": sorted_items(items)})
-    return 201, {"grant_id": gid, "seq": seq, "grant": grant_detail(gid)}
+        repl = reconcile(priority_ids, reason="grant_created")
+    return 201, {"grant_id": gid, "seq": seq, "grant": grant_detail(gid),
+                 "schedule_replan": repl}
 
 
 def op_delegate(gid, body):
@@ -315,6 +348,7 @@ def op_delegate(gid, body):
     to = req_str(body, "to")
     child_delegable = bool(body.get("delegable", False))
     items = norm_items(body.get("scope"))
+    priority_ids = confirmed_reservation_ids()
     with tx():
         p = get_grant(gid)
         if not is_usable(gid):
@@ -341,8 +375,10 @@ def op_delegate(gid, body):
         seq = log_event("delegated", {
             "parent_id": gid, "child_id": cid, "by": by, "to": to,
             "delegable": child_delegable, "scope": sorted_items(items)})
+        repl = reconcile(priority_ids, reason="grant_delegated")
     return 201, {"grant_id": cid, "seq": seq,
-                 "child": grant_detail(cid), "parent": grant_detail(gid)}
+                 "child": grant_detail(cid), "parent": grant_detail(gid),
+                 "schedule_replan": repl}
 
 
 def _revoke_whole(gid, by):
@@ -381,6 +417,7 @@ def op_revoke(gid, body):
     require_open()
     by = req_str(body, "by")
     scope_raw = (body or {}).get("scope", None)
+    priority_ids = confirmed_reservation_ids()
     with tx():
         g = get_grant(gid)
         if g["status"] != "active":
@@ -411,11 +448,15 @@ def op_revoke(gid, body):
                     DB.execute("INSERT OR IGNORE INTO returns VALUES(?,?,?,?,?,?)",
                                (gid,) + t + (seq,))
             _maybe_mark_empty_revoked(gid)
+            repl = reconcile(priority_ids, reason="grant_revoked_partial")
             return 200, {"seq": seq, "grant": grant_detail(gid),
-                         "parent": grant_detail(g["parent_id"]) if g["parent_id"] else None}
+                         "parent": grant_detail(g["parent_id"]) if g["parent_id"] else None,
+                         "schedule_replan": repl}
         revoked = _revoke_whole(gid, by)
+        repl = reconcile(priority_ids, reason="grant_revoked_whole")
     return 200, {"revoked_grant_ids": revoked,
-                 "grants": [grant_detail(g) for g in revoked]}
+                 "grants": [grant_detail(g) for g in revoked],
+                 "schedule_replan": repl}
 
 
 def op_perform(body):
@@ -460,7 +501,28 @@ def op_perform(body):
              json.dumps(chain_view(gid), ensure_ascii=False),
              remaining_after, spent_after, seq, now()))
         rid = cur.lastrowid
-    return 201, {"receipt_id": rid, "seq": seq, "receipt": get_receipt(rid)}
+        # 团体预约联动: 本次临时动作已真实占用志愿者/展区时段并扣次;
+        # 若此后任何已确认预约的未办站无法整条兑现, 整个动作回滚拒绝。
+        conf_stations = []
+        for cr in DB.execute("SELECT id FROM reservations WHERE status='confirmed' ORDER BY id"):
+            conf_stations += waiting_stations(cr["id"])
+        plan = solve_plan(conf_stations)
+        if plan is None:
+            raise ApiError(409, "action_breaks_reservations",
+                           "该临时动作的扣次/占用会使当前已确认团体预约无法全部兑现, 已拒绝",
+                           {"reservations_at_risk": [
+                               reservation_summary(DB.execute(
+                                   "SELECT * FROM reservations WHERE id=?",
+                                   (cr["id"],)).fetchone())
+                               for cr in DB.execute(
+                                   "SELECT id FROM reservations WHERE status='confirmed' ORDER BY id")]})
+        persist_solution(plan, conf_stations)
+        if conf_stations:
+            log_event("schedule_replanned", {"reason": "adhoc_action",
+                                              "action_receipt_id": rid,
+                                              "planned_stations": len(conf_stations)})
+    return 201, {"receipt_id": rid, "seq": seq, "receipt": get_receipt(rid),
+                 "reservation_schedule_ok": True}
 
 
 def op_rotate(name, body):
@@ -471,6 +533,7 @@ def op_rotate(name, body):
     if not isinstance(root_ids, list) or not root_ids:
         raise ApiError(400, "bad_field", "root_ids 必须是非空数组")
     by = (body or {}).get("by") or "museum-desk"
+    priority_ids = confirmed_reservation_ids()
     with tx():
         revoked = []
         for rid in root_ids:
@@ -489,8 +552,10 @@ def op_rotate(name, body):
         retained = [grant_detail(r["id"]) for r in DB.execute(
             "SELECT id FROM grants WHERE grantee=? AND status='active'", (name,)).fetchall()
             if is_usable(r["id"])]
+        repl = reconcile(priority_ids, reason="volunteer_rotate")
     return 200, {"seq": seq, "volunteer": name, "revoked_grant_ids": revoked,
                  "retained": retained,
+                 "schedule_replan": repl,
                  "note": "保留的权限均来自未受影响的独立授权来源"}
 
 
@@ -499,8 +564,21 @@ def op_close():
         if is_open():
             DB.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('closed','1')")
             DB.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('closed_at',?)", (now(),))
-            seq = log_event("museum_closed", {})
-            return 200, {"open": False, "seq": seq}
+            # 关馆终止所有剩余行程: 未办站一律 terminated, 已办站与回执保留可查
+            cur_st = DB.execute(
+                "UPDATE reservation_stations SET status='terminated' "
+                "WHERE status='waiting'")
+            terminated_stations = cur_st.rowcount
+            cur_rv = DB.execute(
+                "UPDATE reservations SET status='closed', closed_at=? "
+                "WHERE status IN ('pending','confirmed')", (now(),))
+            terminated_reservations = cur_rv.rowcount
+            seq = log_event("museum_closed", {
+                "terminated_reservations": terminated_reservations,
+                "terminated_stations": terminated_stations})
+            return 200, {"open": False, "seq": seq,
+                         "terminated_reservations": terminated_reservations,
+                         "terminated_stations": terminated_stations}
         return 200, {"open": False, "already_closed": True}
 
 # ---------------------------------------------------------------- 读操作
@@ -547,6 +625,618 @@ def op_gaps(name, body):
                  "complete_sources": complete,
                  "pool_remaining_by_root": pools, "note": note}
 
+# ---------------------------------------------------------------- 团体预约
+
+SLOT_RE = re.compile(r"^(\d{1,2}):([0-5]\d)-(\d{1,2}):([0-5]\d)$")
+
+
+def parse_slot(slot):
+    """HH:MM-HH:MM -> (start_min, end_min); 左闭右开分钟区间。"""
+    if not isinstance(slot, str):
+        raise ApiError(400, "bad_slot", "时段必须是 HH:MM-HH:MM 字符串")
+    m = SLOT_RE.match(slot.strip())
+    if not m:
+        raise ApiError(400, "bad_slot", f"时段 {slot!r} 不是合法的 HH:MM-HH:MM")
+    sh, sm, eh, em = (int(x) for x in m.groups())
+    if sh > 23 or eh > 23:
+        raise ApiError(400, "bad_slot", f"时段 {slot!r} 超出同一运营日")
+    start, end = sh * 60 + sm, eh * 60 + em
+    if start >= end:
+        raise ApiError(400, "bad_slot", f"时段 {slot!r} 起点必须早于终点")
+    return start, end
+
+
+def try_parse_slot(slot):
+    try:
+        return parse_slot(slot)
+    except ApiError:
+        return None
+
+
+def intervals_overlap(a, b):
+    """左闭右开区间重叠判定: [a0,a1) 与 [b0,b1)。"""
+    return a[0] < b[1] and b[0] < a[1]
+
+
+def fmt_hhmm(mins):
+    return f"{mins // 60:02d}:{mins % 60:02d}"
+
+
+def confirmed_reservation_ids():
+    return [r["id"] for r in DB.execute(
+        "SELECT id FROM reservations WHERE status='confirmed' ORDER BY id")]
+
+
+def waiting_stations(reservation_id):
+    return DB.execute(
+        "SELECT * FROM reservation_stations WHERE reservation_id=? AND status='waiting' ORDER BY ord",
+        (reservation_id,)).fetchall()
+
+
+def get_reservation_by_no(booking_no):
+    r = DB.execute("SELECT * FROM reservations WHERE booking_no=?", (booking_no,)).fetchone()
+    if not r:
+        raise ApiError(404, "reservation_not_found", f"预约号 {booking_no} 不存在")
+    return r
+
+
+def station_item_tuples(st):
+    return [(it["floor"], it["zone"], it["action"], it["slot"])
+            for it in json.loads(st["items_json"])]
+
+
+def load_hard_occupations():
+    """所有已实际发生的占用: 已办站(实际志愿者/展区) + 原有临时动作回执。
+    返回 volunteer -> [(start,end,kind,ref)] 与 (floor,zone) -> [...]。"""
+    vol_blocks, zone_blocks = {}, {}
+    for st in DB.execute("SELECT * FROM reservation_stations WHERE status='done'"):
+        iv = (st["start_min"], st["end_min"])
+        vol_blocks.setdefault(st["volunteer"], []).append((iv[0], iv[1], "station", st["id"]))
+        zone_blocks.setdefault((st["floor"], st["zone"]), []).append(
+            (iv[0], iv[1], "station", st["id"]))
+    linked = {r["receipt_id"] for r in DB.execute(
+        "SELECT receipt_id FROM reservation_stations WHERE receipt_id IS NOT NULL")}
+    for rc in DB.execute("SELECT * FROM receipts ORDER BY id"):
+        if rc["id"] in linked:
+            continue  # 站回执的占用已由 done 站行表达
+        for it in json.loads(rc["items_json"]):
+            iv = try_parse_slot(it.get("slot"))
+            if iv is None:
+                continue
+            vol_blocks.setdefault(rc["volunteer"], []).append(
+                (iv[0], iv[1], "action", rc["id"]))
+            zone_blocks.setdefault((it["floor"], it["zone"]), []).append(
+                (iv[0], iv[1], "action", rc["id"]))
+    return vol_blocks, zone_blocks
+
+
+def station_options(st):
+    """一个未办站的全部可行 (候选人, 当前完整覆盖的可用授权) 选项。
+    单一授权必须完整覆盖本站整组动作(禁止拼接), 授权链须全部有效。"""
+    cands = json.loads(st["candidates_json"])
+    items = station_item_tuples(st)
+    opts, seen = [], set()
+    for v in cands:
+        rows = DB.execute(
+            "SELECT id FROM grants WHERE grantee=? AND status='active' ORDER BY id", (v,)).fetchall()
+        for row in rows:
+            gid = row["id"]
+            if not is_usable(gid):
+                continue
+            eff = effective_scope(gid)
+            if all(t in eff for t in items):
+                key = (v, gid)
+                if key in seen:
+                    continue
+                seen.add(key)
+                opts.append({"volunteer": v, "grant_id": gid,
+                             "root_id": get_grant(gid)["root_id"]})
+    return opts
+
+
+def solve_plan(stations):
+    """在资源约束下为一组未办站求一份完整排班。
+    约束: 每站一位候选人+一份完整覆盖授权; 同志愿者/同展区时段不重叠;
+    已办站与临时动作是硬占用; 同 root 各站合用 root 剩余总次数(含已扣)。
+    返回 {station_id: option}; 无解返回 None。"""
+    if not stations:
+        return {}
+    vol_hard, zone_hard = load_hard_occupations()
+
+    def zone_blocked(fz, iv):
+        return any(iv[0] < e and s < iv[1] for s, e, *_ in zone_hard.get(fz, ()))
+
+    # 展区冲突与分配无关, 先做静态判定(需求站 vs 已办/临时动作)
+    for st in stations:
+        if zone_blocked((st["floor"], st["zone"]), (st["start_min"], st["end_min"])):
+            return None
+    for i, a in enumerate(stations):
+        for b in stations[i + 1:]:
+            if (a["floor"], a["zone"]) == (b["floor"], b["zone"]) and intervals_overlap(
+                    (a["start_min"], a["end_min"]), (b["start_min"], b["end_min"])):
+                return None
+
+    opts_by_id = {st["id"]: station_options(st) for st in stations}
+    if any(not opts_by_id[st["id"]] for st in stations):
+        return None
+
+    roots = {o["root_id"] for os_ in opts_by_id.values() for o in os_}
+    base_spent = {r: tree_spent(r) for r in roots}          # 已真实扣次(含已办站/临时动作)
+    root_total = {r: get_grant(r)["total_count"] for r in roots}
+
+    def vol_hard_blocked(v, iv):
+        return any(iv[0] < e and s < iv[1] for s, e, *_ in vol_hard.get(v, ()))
+
+    assignment, assigned_vol, proj = {}, [], {}
+    remaining = list(stations)
+
+    def live_options(st):
+        iv = (st["start_min"], st["end_min"])
+        out = []
+        for o in opts_by_id[st["id"]]:
+            v, r = o["volunteer"], o["root_id"]
+            if vol_hard_blocked(v, iv):
+                continue
+            if any(av == v and iv[0] < ae and as_ < iv[1]
+                   for av, as_, ae, _sid in assigned_vol):
+                continue
+            if base_spent[r] + proj.get(r, 0) + 1 > root_total[r]:
+                continue
+            out.append(o)
+        return out
+
+    def backtrack():
+        if not remaining:
+            return True
+        best, best_opts = None, None
+        for st in remaining:           # MRV: 优先安排当前可行选项最少的站
+            fo = live_options(st)
+            if not fo:
+                return False
+            if best is None or len(fo) < len(best_opts):
+                best, best_opts = st, fo
+                if len(fo) == 1:
+                    break
+        iv = (best["start_min"], best["end_min"])
+        remaining.remove(best)
+        for o in best_opts:
+            assignment[best["id"]] = o
+            assigned_vol.append((o["volunteer"], iv[0], iv[1], best["id"]))
+            proj[o["root_id"]] = proj.get(o["root_id"], 0) + 1
+            if backtrack():
+                return True
+            proj[o["root_id"]] -= 1
+            assigned_vol.pop()
+            del assignment[best["id"]]
+        remaining.append(best)
+        return False
+
+    return dict(assignment) if backtrack() else None
+
+
+def persist_solution(plan, stations):
+    for st in stations:
+        o = plan.get(st["id"])
+        if o:
+            DB.execute(
+                "UPDATE reservation_stations SET plan_volunteer=?, plan_grant_id=?, plan_root_id=? "
+                "WHERE id=?", (o["volunteer"], o["grant_id"], o["root_id"], st["id"]))
+
+
+def reconcile(priority_ids, reason="change"):
+    """恢复排班: 操作前已确认预约优先(按登记先后), 其余待安排预约按登记先后;
+    逐个判断能否在保住本轮已接纳预约的情况下接纳整条剩余行程, 未办站允许整体重排;
+    排不进的保留原号标为 pending, 后面的预约仍可接纳。"""
+    rows = DB.execute(
+        "SELECT * FROM reservations WHERE status IN ('confirmed','pending') ORDER BY id").fetchall()
+    by_id = {r["id"]: r for r in rows}
+    prio = [i for i in priority_ids if i in by_id]
+    seen = set(prio)
+    order = prio + [r["id"] for r in rows if r["id"] not in seen]
+
+    cum_stations, sol, accepted, decisions = [], {}, [], []
+    for rid in order:
+        r = by_id[rid]
+        sts = waiting_stations(rid)
+        if not sts:
+            DB.execute("UPDATE reservations SET status='completed' WHERE id=? "
+                       "AND status IN ('confirmed','pending')", (rid,))
+            decisions.append({"booking_no": r["booking_no"], "reservation_id": rid,
+                               "decision": "completed"})
+            continue
+        trial = cum_stations + list(sts)
+        trial_sol = solve_plan(trial)
+        if trial_sol is not None:
+            cum_stations, sol = trial, trial_sol
+            accepted.append(rid)
+            DB.execute("UPDATE reservations SET status='confirmed' WHERE id=?", (rid,))
+            decisions.append({"booking_no": r["booking_no"], "reservation_id": rid,
+                               "decision": "confirmed", "remaining_stations": len(sts)})
+        else:
+            DB.execute("UPDATE reservations SET status='pending' WHERE id=?", (rid,))
+            DB.execute("UPDATE reservation_stations SET plan_volunteer=NULL, plan_grant_id=NULL, "
+                       "plan_root_id=NULL WHERE reservation_id=? AND status='waiting'", (rid,))
+            decisions.append({"booking_no": r["booking_no"], "reservation_id": rid,
+                               "decision": "pending", "remaining_stations": len(sts),
+                               "reason": "资源(志愿者/展区时段/授权次数)无法整条安排"})
+    persist_solution(sol, cum_stations)
+    seq = log_event("schedule_replanned", {
+        "reason": reason, "priority_ids": priority_ids, "decisions": decisions,
+        "confirmed_booking_nos": [by_id[i]["booking_no"] for i in accepted]})
+    return {"seq": seq, "reason": reason, "decisions": decisions,
+            "confirmed_booking_nos": [by_id[i]["booking_no"] for i in accepted]}
+
+
+def station_view(st):
+    d = {
+        "id": st["id"], "order": st["ord"] + 1, "ord": st["ord"], "name": st["name"],
+        "floor": st["floor"], "zone": st["zone"], "slot": st["slot"],
+        "start": fmt_hhmm(st["start_min"]), "end": fmt_hhmm(st["end_min"]),
+        "start_min": st["start_min"], "end_min": st["end_min"],
+        "items": json.loads(st["items_json"]),
+        "candidates": json.loads(st["candidates_json"]),
+        "status": st["status"],
+        "plan": None, "actual": None,
+    }
+    if st["plan_volunteer"]:
+        d["plan"] = {"volunteer": st["plan_volunteer"], "grant_id": st["plan_grant_id"],
+                     "root_id": st["plan_root_id"], "tentative": True,
+                     "note": "当前排班建议; 到站确认时可按实指定, 之后全局重排"}
+    if st["status"] == "done":
+        d["actual"] = {"volunteer": st["volunteer"], "grant_id": st["grant_id"],
+                       "receipt_id": st["receipt_id"], "confirmed_at": st["confirmed_at"],
+                       "seq": st["confirm_seq"]}
+    return d
+
+
+def reservation_summary(r):
+    done = DB.execute(
+        "SELECT COUNT(*) AS c FROM reservation_stations WHERE reservation_id=? AND status='done'",
+        (r["id"],)).fetchone()["c"]
+    total = DB.execute(
+        "SELECT COUNT(*) AS c FROM reservation_stations WHERE reservation_id=?",
+        (r["id"],)).fetchone()["c"]
+    nxt = DB.execute(
+        "SELECT ord FROM reservation_stations WHERE reservation_id=? AND status='waiting' "
+        "ORDER BY ord LIMIT 1", (r["id"],)).fetchone()
+    return {"booking_no": r["booking_no"], "reservation_id": r["id"],
+            "teacher": r["teacher"], "group_name": r["group_name"], "status": r["status"],
+            "station_count": total, "done_count": done,
+            "next_order": (nxt["ord"] + 1) if nxt else None,
+            "created_at": r["created_at"]}
+
+
+def reservation_detail(r):
+    sts = DB.execute(
+        "SELECT * FROM reservation_stations WHERE reservation_id=? ORDER BY ord",
+        (r["id"],)).fetchall()
+    stations = [station_view(st) for st in sts]
+    next_station = next((v for v in stations if v["status"] == "waiting"), None)
+    receipts = [get_receipt(st["receipt_id"]) for st in sts
+                if st["status"] == "done" and st["receipt_id"]]
+    return {
+        "booking_no": r["booking_no"], "reservation_id": r["id"],
+        "teacher": r["teacher"], "group_name": r["group_name"], "status": r["status"],
+        "museum_open": is_open(), "created_at": r["created_at"],
+        "cancelled_at": r["cancelled_at"], "cancel_reason": r["cancel_reason"],
+        "closed_at": r["closed_at"],
+        "station_count": len(stations),
+        "itinerary": stations,
+        "next_station": next_station,
+        "can_checkin": r["status"] == "confirmed" and next_station is not None,
+        "done_receipts": receipts,
+        "promise": "馆方只承诺目录中的展区(floor/zone)与时段(slot); 未办站的志愿者与授权可重排",
+    }
+
+
+def op_create_reservation(body):
+    """提交一条按时间排列的多站团体行程; 只有整条剩余行程能安排时才确认, 否则待安排。"""
+    require_open()
+    teacher = req_str(body, "teacher")
+    gn = body.get("group_name")
+    group_name = gn.strip() if isinstance(gn, str) and gn.strip() else None
+    raw_stations = body.get("stations")
+    if not isinstance(raw_stations, list) or not raw_stations:
+        raise ApiError(400, "bad_stations", "stations 必须是非空数组(按时间排列的多站行程)")
+    priority_ids = confirmed_reservation_ids()
+    parsed = []
+    for idx, rs in enumerate(raw_stations):
+        if not isinstance(rs, dict):
+            raise ApiError(400, "bad_station", f"stations[{idx}] 必须是对象")
+        items = norm_items(rs.get("items"), field=f"stations[{idx}].items")
+        zones = {(t[0], t[1]) for t in items}
+        slots = {t[3] for t in items}
+        if len(zones) != 1:
+            raise ApiError(400, "station_mixed_zone",
+                           f"第 {idx + 1} 站的动作必须属于同一展区(楼层+分区)",
+                           {"zones": sorted(zones)})
+        if len(slots) != 1:
+            raise ApiError(400, "station_mixed_slot",
+                           f"第 {idx + 1} 站的动作必须使用同一时段", {"slots": sorted(slots)})
+        floor, zone = next(iter(zones))
+        slot = next(iter(slots))
+        s_min, e_min = parse_slot(slot)
+        missing_cat = [t for t in items if not DB.execute(
+            "SELECT 1 FROM catalog WHERE floor=? AND zone=? AND action=? AND slot=?", t).fetchone()]
+        if missing_cat:
+            raise ApiError(409, "not_in_catalog",
+                           f"第 {idx + 1} 站选用的动作必须存在于现有目录",
+                           {"items": sorted_items(missing_cat)})
+        cands = rs.get("candidates")
+        if not isinstance(cands, list):
+            cands = rs.get("volunteers", rs.get("candidate_volunteers"))
+        if not isinstance(cands, list) or not cands or not all(
+                isinstance(c, str) and c.strip() for c in cands):
+            raise ApiError(400, "bad_candidates",
+                           f"第 {idx + 1} 站必须列出可到岗志愿者 candidates(非空字符串数组)")
+        cands = list(dict.fromkeys(c.strip() for c in cands))
+        nm = rs.get("name")
+        name = nm.strip() if isinstance(nm, str) and nm.strip() else f"{zone} {slot}"
+        parsed.append({"name": name, "floor": floor, "zone": zone, "slot": slot,
+                       "s": s_min, "e": e_min, "items": items, "cands": cands})
+    parsed.sort(key=lambda x: (x["s"], x["e"]))   # 按时间确定站序
+    for i in range(len(parsed)):
+        for j in range(i + 1, len(parsed)):
+            if intervals_overlap((parsed[i]["s"], parsed[i]["e"]),
+                                 (parsed[j]["s"], parsed[j]["e"])):
+                raise ApiError(400, "group_station_overlap",
+                               "同一预约内各站时段不得重叠(按左闭右开分钟区间)",
+                               {"stations": [
+                                   {"name": parsed[i]["name"], "slot": parsed[i]["slot"]},
+                                   {"name": parsed[j]["name"], "slot": parsed[j]["slot"]}]})
+    with tx():
+        cur = DB.execute(
+            "INSERT INTO reservations(booking_no,teacher,group_name,status,created_at)"
+            " VALUES(NULL,?,?, 'pending', ?)", (teacher, group_name, now()))
+        rid = cur.lastrowid
+        booking_no = f"BK-{rid:04d}"
+        DB.execute("UPDATE reservations SET booking_no=? WHERE id=?", (booking_no, rid))
+        for ord_, st in enumerate(parsed):
+            DB.execute(
+                "INSERT INTO reservation_stations(reservation_id,ord,name,floor,zone,slot,"
+                "start_min,end_min,items_json,candidates_json,status)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?, 'waiting')",
+                (rid, ord_, st["name"], st["floor"], st["zone"], st["slot"],
+                 st["s"], st["e"], json.dumps(sorted_items(st["items"]), ensure_ascii=False),
+                 json.dumps(st["cands"], ensure_ascii=False)))
+        seq = log_event("reservation_submitted", {
+            "booking_no": booking_no, "teacher": teacher, "group_name": group_name,
+            "station_count": len(parsed),
+            "stations": [{"order": i + 1, "name": s["name"], "floor": s["floor"], "zone": s["zone"],
+                          "slot": s["slot"], "items": sorted_items(s["items"]),
+                          "candidates": s["cands"]} for i, s in enumerate(parsed)]})
+        repl = reconcile(priority_ids, reason="reservation_submitted")
+        detail = reservation_detail(DB.execute(
+            "SELECT * FROM reservations WHERE id=?", (rid,)).fetchone())
+    return 201, {"reservation": detail, "seq": seq, "reconcile": repl,
+                 "scheduling_status": detail["status"],
+                 "message": ("预约已确认, 请凭预约号到站办理" if detail["status"] == "confirmed"
+                             else "已登记原预约号; 当前资源排不开, 标记为待安排, 资源变化后自动恢复排班")}
+
+
+def op_list_reservations(q):
+    status = q.get("status", [None])[0]
+    sql, args = "SELECT * FROM reservations", []
+    if status:
+        sql += " WHERE status=?"
+        args.append(status)
+    sql += " ORDER BY id"
+    rows = DB.execute(sql, args).fetchall()
+    return 200, {"reservations": [reservation_summary(r) for r in rows]}
+
+
+def op_get_reservation(booking_no):
+    r = get_reservation_by_no(booking_no)
+    return 200, reservation_detail(r)
+
+
+def op_cancel_reservation(booking_no, body):
+    """取消只终止剩余(未办)行程; 已办站与回执不受影响, 随后按优先级恢复排班。"""
+    reason = (body or {}).get("reason")
+    reason = reason.strip() if isinstance(reason, str) and reason.strip() else None
+    with tx():
+        r = get_reservation_by_no(booking_no)
+        if r["status"] == "cancelled":
+            return 200, {"reservation": reservation_detail(r), "already_cancelled": True}
+        if r["status"] == "completed":
+            return 200, {"reservation": reservation_detail(r), "already_completed": True,
+                         "terminated_stations": 0}
+        require_open()
+        priority_ids = confirmed_reservation_ids()
+        DB.execute("UPDATE reservations SET status='cancelled', cancelled_at=?, cancel_reason=? WHERE id=?",
+                   (now(), reason, r["id"]))
+        cur = DB.execute(
+            "UPDATE reservation_stations SET status='cancelled' "
+            "WHERE reservation_id=? AND status='waiting'", (r["id"],))
+        terminated = cur.rowcount
+        by = (body or {}).get("by") or r["teacher"]
+        seq = log_event("reservation_cancelled", {
+            "booking_no": booking_no, "by": by, "reason": reason,
+            "terminated_stations": terminated})
+        repl = reconcile(priority_ids, reason="reservation_cancelled")
+        detail = reservation_detail(DB.execute(
+            "SELECT * FROM reservations WHERE id=?", (r["id"],)).fetchone())
+    return 200, {"reservation": detail, "seq": seq,
+                 "terminated_stations": terminated, "reconcile": repl}
+
+
+def op_station_checkin(booking_no, body, path_order=None):
+    """下一站到站确认: 指定本站候选志愿者与其当前完整覆盖授权;
+    本次占用+扣次后仍须能兑现全部已确认预约的剩余行程与本团余下各站。
+    已办站用原人员/授权重试 -> 返回原回执且不再扣次(收权/取消/关馆后亦然)。"""
+    body = body or {}
+    with tx():
+        r = get_reservation_by_no(booking_no)
+        want_order = path_order
+        if want_order is None:
+            want_order = body.get("order", body.get("ord"))
+        if want_order is not None and (not isinstance(want_order, int)
+                                       or isinstance(want_order, bool) or want_order < 1):
+            raise ApiError(400, "bad_order", "站序号 order 必须是从 1 开始的整数")
+
+        # 定位目标站: 显式 order 优先; 否则取下一个未办站
+        target = None
+        if want_order is not None:
+            target = DB.execute(
+                "SELECT * FROM reservation_stations WHERE reservation_id=? AND ord=?",
+                (r["id"], want_order - 1)).fetchone()
+            if target is None:
+                raise ApiError(404, "station_not_found",
+                               f"预约 {booking_no} 没有第 {want_order} 站")
+        else:
+            target = waiting_stations(r["id"])[0] if waiting_stations(r["id"]) else None
+            if target is None:
+                target = DB.execute(
+                    "SELECT * FROM reservation_stations WHERE reservation_id=? ORDER BY ord DESC LIMIT 1",
+                    (r["id"],)).fetchone()
+
+        # 幂等重试: 目标站已办 -> 原人员+原授权一致则返回原回执, 不扣次、不看馆态
+        if target is not None and target["status"] == "done":
+            try:
+                rv = req_str(body, "volunteer")
+                gv = req_int(body, "grant_id")
+            except ApiError:
+                rv, gv = target["volunteer"], target["grant_id"]
+            if rv == target["volunteer"] and gv == target["grant_id"]:
+                receipt = get_receipt(target["receipt_id"])
+                return 200, {"receipt_id": target["receipt_id"],
+                              "seq": receipt["seq"], "receipt": receipt,
+                              "station": station_view(target),
+                              "reservation": reservation_detail(r),
+                              "idempotent": True,
+                              "message": "该站已办结, 返回原回执, 未再次扣次"}
+            raise ApiError(409, "station_already_done",
+                           "该站已办结; 请以原志愿者与原授权重试以取回原回执",
+                           {"original": {"volunteer": target["volunteer"],
+                                         "grant_id": target["grant_id"],
+                                         "receipt_id": target["receipt_id"]}})
+
+        # 以下为新确认: 馆必须开放、预约必须已确认、目标必须是下一站
+        require_open()
+        if r["status"] != "confirmed":
+            raise ApiError(409, "reservation_not_confirmed",
+                           f"预约 {booking_no} 当前为 {r['status']} 状态; "
+                           "只有已确认预约的下一站可到站确认",
+                           {"status": r["status"]})
+        nxt = waiting_stations(r["id"])[0]
+        if target["id"] != nxt["id"]:
+            raise ApiError(409, "not_next_station",
+                           "只有按时间顺序的下一个未办站可到站确认",
+                           {"next_order": nxt["ord"] + 1,
+                            "requested_order": target["ord"] + 1})
+
+        volunteer = req_str(body, "volunteer")
+        gid = req_int(body, "grant_id")
+        candidates = json.loads(target["candidates_json"])
+        if volunteer not in candidates:
+            raise ApiError(403, "not_candidate",
+                           f"志愿者 {volunteer} 不在本站可到岗候选人名单中",
+                           {"candidates": candidates})
+        g = get_grant(gid)
+        if g["grantee"] != volunteer:
+            raise ApiError(403, "not_holder", "该授权不属于此志愿者",
+                           {"holder": g["grantee"]})
+        if not is_usable(gid):
+            raise ApiError(409, "grant_inactive",
+                           "来源授权不可用(已收回或上游已收回)", {"chain": chain_view(gid)})
+        eff = effective_scope(gid)
+        items = station_item_tuples(target)
+        missing = [t for t in items if t not in eff]
+        if missing:
+            raise ApiError(409, "incomplete_source",
+                           "指定授权未完整覆盖本站整组动作; 不允许拼接多份授权",
+                           {"missing": sorted_items(missing),
+                            "missing_coverage": covering_grants(volunteer, missing)})
+        remaining = pool_remaining(g["root_id"])
+        if remaining < 1:
+            raise ApiError(409, "count_exhausted", "该授权树的总次数已用完",
+                           {"root_id": g["root_id"],
+                            "total": get_grant(g["root_id"])["total_count"]})
+
+        # 扣次 + 生成原有动作回执(与 /actions 同构) + 站落为已办
+        DB.execute("UPDATE grants SET spent_count = spent_count + 1 WHERE id=?", (gid,))
+        spent_after = g["spent_count"] + 1
+        remaining_after = remaining - 1
+        seq = log_event("station_checked_in", {
+            "booking_no": r["booking_no"], "station_id": target["id"],
+            "order": target["ord"] + 1, "volunteer": volunteer, "grant_id": gid,
+            "root_id": g["root_id"], "items": sorted_items(items)})
+        cur = DB.execute(
+            "INSERT INTO receipts(grant_id, root_id, volunteer, items_json,"
+            " scope_snapshot_json, chain_json, pool_remaining_after,"
+            " grant_spent_after, seq, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (gid, g["root_id"], volunteer,
+             json.dumps(sorted_items(items), ensure_ascii=False),
+             json.dumps(sorted_items(eff), ensure_ascii=False),
+             json.dumps(chain_view(gid), ensure_ascii=False),
+             remaining_after, spent_after, seq, now()))
+        rid_rcpt = cur.lastrowid
+        DB.execute(
+            "UPDATE reservation_stations SET status='done', volunteer=?, grant_id=?, "
+            "receipt_id=?, confirmed_at=?, confirm_seq=? WHERE id=?",
+            (volunteer, gid, rid_rcpt, now(), seq, target["id"]))
+
+        # 全局兑现闸门: 扣次与本次占用后, 所有已确认预约的未办站必须仍能整条安排
+        conf_ids = confirmed_reservation_ids()
+        conf_stations = []
+        for crid in conf_ids:
+            conf_stations += waiting_stations(crid)
+        gate_plan = solve_plan(conf_stations)
+        if gate_plan is None:
+            raise ApiError(409, "checkin_breaks_schedule",
+                           "本次确认指定的人员/授权与扣次会使其他已确认预约或本团余下各站"
+                           "无法兑现, 本次到站确认已拒绝(事务回滚, 未扣次)",
+                           {"booking_no": booking_no, "station_order": target["ord"] + 1})
+        # 通过后按统一规则恢复排班(含待安排预约的晋升尝试)并落盘
+        repl = reconcile(conf_ids, reason="station_checked_in")
+        st_done = DB.execute("SELECT * FROM reservation_stations WHERE id=?",
+                             (target["id"],)).fetchone()
+        r_now = DB.execute("SELECT * FROM reservations WHERE id=?", (r["id"],)).fetchone()
+    return 201, {"receipt_id": rid_rcpt, "seq": seq,
+                 "receipt": get_receipt(rid_rcpt),
+                 "station": station_view(st_done),
+                 "reservation": reservation_detail(r_now),
+                 "reconcile": repl, "idempotent": False}
+
+
+def op_schedule():
+    """馆务排班: 现场求解一份能兑现当前所有已确认预约的排班(未办站可重排)。"""
+    conf = DB.execute(
+        "SELECT * FROM reservations WHERE status='confirmed' ORDER BY id").fetchall()
+    waiting = []
+    for r in conf:
+        waiting += waiting_stations(r["id"])
+    sol = solve_plan(waiting) if waiting else {}
+    schedule = []
+    for r in conf:
+        sts = DB.execute(
+            "SELECT * FROM reservation_stations WHERE reservation_id=? ORDER BY ord",
+            (r["id"],)).fetchall()
+        stations = []
+        for st in sts:
+            v = station_view(st)
+            if st["status"] == "waiting" and sol is not None and st["id"] in sol:
+                o = sol[st["id"]]
+                v["plan"] = {"volunteer": o["volunteer"], "grant_id": o["grant_id"],
+                             "root_id": o["root_id"], "tentative": True,
+                             "source": "current_solver"}
+            stations.append(v)
+        schedule.append({"booking_no": r["booking_no"], "teacher": r["teacher"],
+                         "group_name": r["group_name"], "status": r["status"],
+                         "station_count": len(stations), "stations": stations})
+    pending = [reservation_summary(r) for r in DB.execute(
+        "SELECT * FROM reservations WHERE status='pending' ORDER BY id")]
+    cancelled = [reservation_summary(r) for r in DB.execute(
+        "SELECT * FROM reservations WHERE status IN ('cancelled','closed','completed') ORDER BY id")]
+    return 200, {"museum_open": is_open(), "generated_at": now(),
+                 "feasible": sol is not None,
+                 "confirmed_reservation_count": len(conf),
+                 "pending_reservation_count": len(pending),
+                 "schedule": schedule, "pending": pending, "history": cancelled,
+                 "note": "本排班保证所有已确认预约的未办站可由一位候选人凭一份完整覆盖授权兑现; "
+                         "到站确认以实际指定为准, 之后自动重排"}
+
+
 # ---------------------------------------------------------------- 路由
 
 def route(method, url, body):
@@ -561,6 +1251,11 @@ def route(method, url, body):
             "POST /actions", "GET /receipts", "GET /receipts/{id}",
             "GET /volunteers/{name}/capabilities", "POST /volunteers/{name}/gaps",
             "POST /volunteers/{name}/rotate",
+            "POST /reservations", "GET /reservations", "GET /reservations/{booking_no}",
+            "POST /reservations/{booking_no}/cancel",
+            "POST /reservations/{booking_no}/checkin",
+            "POST /reservations/{booking_no}/stations/{order}/checkin",
+            "GET /schedule (馆务排班; 别名 /roster /arrangements /bookings)",
             "GET /museum", "POST /museum/close", "GET /events?since="]}
     if method == "GET" and p == "/health":
         return 200, {"ok": True}
@@ -604,6 +1299,28 @@ def route(method, url, body):
         return 200, {"events": [{"seq": r["seq"], "type": r["type"],
                                  "payload": json.loads(r["payload_json"]),
                                  "created_at": r["created_at"]} for r in rows]}
+
+    # ------------------------------------------------ 团体预约 / 排班
+    if method == "POST" and p in ("/reservations", "/bookings", "/groups", "/tours"):
+        return op_create_reservation(body)
+    if method == "GET" and p in ("/reservations", "/bookings", "/groups", "/tours"):
+        return op_list_reservations(q)
+    if method == "GET" and p in ("/schedule", "/scheduling", "/roster", "/arrangements", "/duty"):
+        return op_schedule()
+
+    m = re.fullmatch(r"/(?:reservations|bookings|booking|groups|tours)/([^/]+)", p)
+    if m and method == "GET":
+        return op_get_reservation(m.group(1))
+    m = re.fullmatch(r"/(?:reservations|bookings|groups|tours)/([^/]+)/cancel", p)
+    if m and method == "POST":
+        return op_cancel_reservation(m.group(1), body)
+    m = re.fullmatch(r"/(?:reservations|bookings|groups|tours)/([^/]+)/checkin", p)
+    if m and method == "POST":
+        return op_station_checkin(m.group(1), body)
+    m = re.fullmatch(
+        r"/(?:reservations|bookings|groups|tours)/([^/]+)/stations/(\d+)/(?:checkin|confirm|arrive)", p)
+    if m and method == "POST":
+        return op_station_checkin(m.group(1), body, path_order=int(m.group(2)))
 
     m = re.fullmatch(r"/grants/(\d+)", p)
     if m and method == "GET":
