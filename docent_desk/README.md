@@ -20,6 +20,15 @@ python3 demo_groups.py     # 同样自动拉起独立 server 实例跑完整场�
 # 闭馆后核定更正与付款对账端到端示例(默认计酬/整笔替换/核定为零/出单/
 #   乱序回报/在途拒付/付款后更正/超额待抵扣/并发/重启续办)
 python3 demo_payments.py   # 自动拉起独立 server 实例跑完整场景
+
+# 无障碍导览设备借还 + 合装 + 故障追查端到端示例(登记/开单/分次归还/同笔换件/
+#   晚登记故障按历史合装-复位顺序重放/多故障/复位边界/关馆闸门/办理号幂等冲突/
+#   并发逐笔顺序/重启续办/多入口别名, 13 节带断言)
+python3 demo_devices.py    # 自动拉起独立 server 实例跑完整场景; --keep 保留临时库
+
+# 纯 curl 的可运行 HTTP 示例(脚本可自建临时服务, 跑完自动关闭):
+bash examples_devices.sh --self-contained
+# 或先 `python3 server.py --port 8080 --db devices.db`, 再 `bash examples_devices.sh`
 ```
 
 所有状态在 SQLite 中；停服后用同一个 `--db` 重启即可接着办理
@@ -285,3 +294,171 @@ python3 demo_payments.py   # 自动拉起独立 server 实例跑完整场景
 事件日志新增 `receipt_adjudicated`、`payment_batch_created`、`payment_line_result`
 三类事件，仍带全局 `seq`，可经 `GET /events?since=` 复核串行化顺序。
 `python3 demo_payments.py` 一键执行 10 节带断言的完整场景（含重启后续办与并发出单）。
+
+---
+
+# 无障碍导览设备：实物借还与故障追查（同一 HTTP 服务，`demo_devices.py`）
+
+讲解台借出的每套无障碍导览设备 = **一只接收器 `receiver` + 一只可拆控制器
+`controller`**，两件合装时可能互相带入错误导览配置。本域只记录现场办理，不接真实
+设备；与既有授权/预约/付款域共用同一个 `server.py`、同一套 SQLite、全局锁与
+`events.seq` 串行顺序。运行：
+
+```bash
+python3 server.py --port 8080 --db devices.db        # 起服务
+python3 demo_devices.py                              # 13 节带断言端到端(自动起临时服务)
+bash examples_devices.sh --self-contained             # 纯 curl 示例(自建临时服务)
+```
+
+所有设备域接口同时挂在 `/devices`（别名 `/device`、`/guide-devices`、
+`/guide_devices`、`/accessibility-devices`、`/aids`）与顶层资源路径
+`/items`、`/loans`、`/assemblies`、`/faults`、`/resets`、`/desk` 下；编号
+`LOAN-0001`/`ASM-0001`/`FLT-0001`/`RST-0001` 的路径参数也接受数字主键或
+`LD-1`/`A-1`/`F-1` 简写。
+
+## 业务规则（与需求逐条对应）
+
+1. **登记**：柜台按唯一序列号 `serial_no` 登记两类配件（`kind=receiver|controller`，
+   也接受中文“接收器/可拆控制器”等别名），初始 `cabinet`（在柜）；重复 SN 返回
+   `409 serial_exists`。
+2. **开借单** `POST /devices/loans`：指定访客（`visitor_name`，可选
+   `visitor_contact` 电话；也接受 `visitor:{name,contact}`）与**实际交出的一对**
+   `receiver_sn` + `controller_sn`。校验类型、在柜、当前不受故障影响；成功后生成
+   借单号 `LOAN-####` 与该对的**合装编号** `ASM-####`（`kind=loan`）。
+3. **分次归还** `POST /devices/loans/{no}/returns`：体 `{serial_numbers:[...]}`
+   （也接受单个 `serial_no` 或 `serials/sns/items`）。只接受当前仍挂该单的 SN；
+   可分多笔、可一次还一对；全部卸下后借单 `settled`。**归还不产生合装，也不解除
+   故障影响**；受影响件照常接收回柜。清单中任一 SN 不在单上则整笔 `409
+   serial_not_on_loan`，全部不生效。
+4. **换件** `POST /devices/loans/{no}/replace`：一笔内验收仍挂该单的旧件
+   `old_serial_no`（回柜）并交出**同类**新件 `new_serial_no`（出柜挂单），保留另一
+   类旧件 `retained_sn`；换完必须仍是一对（换前该单须恰挂“旧件 + 另一类保留件”，
+   否则 `409 replace_requires_pair`）。成功后为新组合生成新合装 `ASM-####`
+   （`kind=replace`）并留 `device_replacements` 台账（旧/新/保留/新合装）。
+   新件必须**在柜且未受故障影响**，保留旧件也必须**未受影响**，否则
+   `409 replace_blocked`（`details.blocked` 逐件给原因），整笔回滚、旧件仍挂单、
+   新件不出柜、不生合装。异类换件 `409 kind_mismatch`。
+5. **单一占用不变量**：一件配件任一时刻只能 `cabinet` 或挂在一张 `active` 借单上
+   （`device_items.loan_id` + `device_loan_items.detached_seq IS NULL`）。
+6. **关馆**：复用既有馆态 `meta.closed`（`POST /museum/close` 或设备域
+   `POST /devices/close`；`POST /museum/open` / `POST /devices/open` 重开）。
+   关馆后开单与换件返回 `423 museum_closed`；**归还、故障登记、复位、所有查询照常**。
+7. **故障模型（核心）**：
+   - 技术员 `POST /devices/faults` 以一次**已发生的合装** `anchor_assembly_id`
+     （`ASM-xxxx` 或 id）为起点登记一宗故障 `FLT-####`。锚点合装两件**都视为**
+     带入错误配置。
+   - 追查按**服务成功登记的全局 `events.seq`** 顺序重放“合装 + 复位”时间线：
+     锚点之后的每个合装，只要参与件中至少一件对该故障仍为“受影响”，合装后两件
+     都受影响（并把该合装记入受影响列表、记录触发件）；否则不传播。
+   - 复位 `POST /devices/items/{sn}/reset`（或 `POST /devices/resets`）只允许对
+     **实际在柜**的单件登记（在借件 `409 reset_requires_cabinet`），生成
+     `RST-####`；重放时该复位点把该 SN 对**这宗**故障的影响清零（“解除截至这次
+     复位带入的故障”）。复位不清除其他件、不抹去任何历史受影响合装。
+   - 一件可同时受多宗故障：每宗故障独立重放；一次物理复位在各宗故障的重放中都
+     是该 SN 的清零切点。**晚登记的故障**同样从其锚点沿历史时间线（含登记之前
+     发生的复位与合装）重放，因此“先换件/归还/复位、后登记故障”的场景能被正确
+     追查到。
+   - 每次开单/换件的发放校验与柜台“当前可借”都取**全部已登记故障重放后的当前
+     并集**：`在柜 且 不在任何故障的 current_affected 中` 才 `lendable=true`。
+     故障登记后立即拦截受影响件后续发放；之后新发生的干净合装（两件均已被复位
+     或从未被波及）不会被旧故障追加。
+8. **办理号幂等**：每个设备域写操作接收调用方办理号，放体字段 `op_id`
+   （别名 `op_no/operation_id/operation_no/request_id/idempotency_key/办理号`）
+   或请求头 `X-Op-Id`（及 `X-Operation-Id`、`X-Idempotency-Key` 等）。服务端把
+   `(endpoint, 规范化请求体)` 的哈希与原响应、HTTP 状态同业务变更放在**同一个
+   事务**写入 `device_op_records`：
+   - 同号同内容重送 → 返回**原办理结果与原状态**，响应带 `idempotent:true`，不
+     重复生效（即使原操作是分次归还，取回的也是当时冻结的结果）；
+   - 同号不同内容 → `409 op_id_conflict`（附原 endpoint/status）；
+   - 失败的业务校验不写台账，同号修正后可重新办理；
+   - 台账在 SQLite 中，重启同一 `--db` 后重送仍取原结果，查账与续办不受影响。
+9. **并发顺序**：HTTP 层 `ThreadingHTTPServer` + 进程内全局 `RLock` 包住
+   `route()`，写事务 `BEGIN IMMEDIATE`；所有成功笔次在 `events` 表有单调
+   `seq`。并发办理的结果等价于某个完整逐笔顺序（`demo_devices.py` 第 11 节：
+   6 个不同办理号抢同一对恰 1 成 5 拒；4 个同办理号并发只产生一张借单）。
+
+## 数据模型（随 `SCHEMA` 自动建表）
+
+- `device_items(sn PK, kind, status cabinet|loaned, loan_id, registered_seq, created_at)`
+- `device_loans(id, loan_no UNIQUE LOAN-####, visitor_name, visitor_contact,
+  status active|settled, created_seq, created_at, settled_at)`
+- `device_loan_items(loan_id, sn, kind, attached_seq, detached_seq NULL=仍挂单,
+  detach_reason return|replace, UNIQUE(loan_id,sn))`
+- `device_assemblies(id, assembly_no UNIQUE ASM-####, seq UNIQUE=产生该合装的写操作
+  全局 seq, loan_id, kind loan|replace, receiver_sn, controller_sn, source_op_id)`
+- `device_returns(loan_id, sn, seq, op_id)`（分次归还流水）
+- `device_replacements(loan_id, old_sn, new_sn, retained_sn, assembly_id, seq, op_id, note)`
+- `device_faults(id, fault_no UNIQUE FLT-####, anchor_assembly_id, note, technician,
+  registered_seq, op_id)`
+- `device_resets(id, reset_no UNIQUE RST-####, sn, seq UNIQUE, op_id, note, technician)`
+- `device_op_records(op_id PK, endpoint, content_hash, request_json, status,
+  response_json, created_at)`
+
+设备域写操作同时向共享 `events` 表追加 `device_item_registered` /
+`device_loan_opened` / `device_returned` / `device_replaced` /
+`device_fault_registered` / `device_reset_registered` / `device_desk_closed` /
+`museum_opened` 事件，可用既有 `GET /events?since=` 复核逐笔顺序。
+
+## API 一览（前缀 `/devices`，下表路径省略前缀；错误信封同既有服务）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/devices/desk`、`/devices/overview` | 馆态（open/closed/closed_at）、计数、可借清单、当前受影响件、未结借单 |
+| POST | `/devices/close`、`/devices/open` | 关馆/开馆（与 `POST /museum/close`、`POST /museum/open` 同一 `closed` 态） |
+| POST | `/devices/items` | 登记配件 `{op_id, serial_no, kind, note?}` → 201 `{item, seq}` |
+| GET | `/devices/items` | 列表；过滤 `kind`、`status=cabinet|loaned`、`lendable=true`、`affected=true`、`q=` |
+| GET | `/devices/items/{sn}` | 单件：保管状态、`lendable`、`affected_faults`、登记/借还/合装/复位履历 |
+| POST | `/devices/items/{sn}/reset` | 在柜单件配置复位 `{op_id,note?,technician?}` → 清除该件当前故障并返回 `cleared_faults` |
+| POST | `/devices/loans` | 开单 `{op_id, visitor_name, visitor_contact?, receiver_sn, controller_sn, operator?}` → 201 `{loan, assembly, loan_no, assembly_no}` |
+| GET | `/devices/loans` | 借单列表；过滤 `status=active|settled`、`visitor=`、`sn=`（历史挂过） |
+| GET | `/devices/loans/{loan_no}` | 借单详情：访客、`current_serials`（仍应归还，含每件可借/受影响状态）、`return_history`、`replacement_history`（历次实际换件）、`assemblies`（历次合装） |
+| POST | `/devices/loans/{loan_no}/returns` | 分次归还 `{op_id, serial_numbers:[...]}` → `{loan, returned, settled, remaining_outstanding, seq}`；别名 `/return` |
+| POST | `/devices/loans/{loan_no}/replace` | 同笔换件 `{op_id, old_serial_no, new_serial_no, note?}` → `{loan, replacement, assembly}`；别名 `/swap`、`/exchange` |
+| GET | `/devices/assemblies` | 合装列表；过滤 `kind=loan|replace`、`loan_no=`、`fault=FLT-####`（只看该故障受影响合装） |
+| GET | `/devices/assemblies/{asm_no}` | 合装详情（一对 SN、所属借单与访客、`affected_by_faults`） |
+| POST | `/devices/faults` | 登记故障 `{op_id, anchor_assembly_id:"ASM-0001"|id, note?, technician?}` → 201 `{fault, seq}`，响应即完整追查结果 |
+| GET | `/devices/faults` | 故障摘要列表（锚点、受影响合装数、当前受影响 SN） |
+| GET | `/devices/faults/{fault_no}` | 故障详情：锚点、**受影响合装（含所属借单，含已归还）**、`affected_loans` 与 `contact_visitors`（访客姓名/电话/借单状态）、**`current_affected_serials`（每件当前 SN + 保管状态/借单号/全部故障号）**、`propagation_path`（逐合装触发件）、`reset_points` |
+| POST | `/devices/resets` | 复位的另一入口 `{op_id, serial_no,...}`；`GET /devices/resets` 复位流水 |
+| GET | `/devices/ops/{op_id}` | 按办理号查原 endpoint/状态/请求/原响应（查账） |
+
+常见错误码：`bad_json`/`bad_field`/`bad_kind`/`bad_serial`/`bad_visitor`/
+`bad_pair`/`bad_returns`/`bad_anchor`（400）；`device_item_not_found`/
+`loan_not_found`/`assembly_not_found`/`fault_not_found`/`op_record_not_found`
+（404）；`serial_exists`、`kind_mismatch`、`pair_not_issuable`、
+`serial_not_on_loan`、`loan_settled`、`loan_not_active`、`same_serial`、
+`replace_requires_pair`、`replace_blocked`、`old_not_on_loan`、
+`reset_requires_cabinet`、`op_id_conflict`（409）；`museum_closed`（423）。
+
+## 最小 HTTP 示例
+
+```bash
+# 起服务
+python3 server.py --port 8080 --db devices.db &
+
+# 登记一对
+curl -s -X POST localhost:8080/devices/items -H 'Content-Type: application/json' \
+  -d '{"op_id":"o1","serial_no":"RX-01","kind":"receiver"}'
+curl -s -X POST localhost:8080/devices/items -H 'Content-Type: application/json' \
+  -d '{"op_id":"o2","serial_no":"CTL-01","kind":"controller"}'
+
+# 开单 -> ASM-0001
+curl -s -X POST localhost:8080/devices/loans -H 'Content-Type: application/json' \
+  -d '{"op_id":"o3","visitor_name":"林访客","visitor_contact":"13900000001",
+       "receiver_sn":"RX-01","controller_sn":"CTL-01"}'
+
+# 换件(CTL-01 回柜, CTL-02 交出, 保留 RX-01) -> ASM-0002
+curl -s -X POST localhost:8080/devices/loans/LOAN-0001/replace \
+  -H 'Content-Type: application/json' \
+  -d '{"op_id":"o4","old_serial_no":"CTL-01","new_serial_no":"CTL-02"}'
+
+# 以最早合装登记故障并追查
+curl -s -X POST localhost:8080/devices/faults -H 'Content-Type: application/json' \
+  -d '{"op_id":"o5","anchor_assembly_id":"ASM-0001","technician":"王技术员"}' \
+  | python3 -m json.tool
+```
+
+完整可运行脚本见 `examples_devices.sh`（自带断言与预期状态码），完整业务场景与
+并发/重启断言见 `demo_devices.py`（第 5–8 节专门构造“换过件、归还过、借给别人、
+复位过、故障晚登记、两宗故障叠加”的追查链并逐笔断言）。
+

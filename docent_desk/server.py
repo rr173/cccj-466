@@ -20,6 +20,7 @@
 """
 import argparse
 import datetime
+import hashlib
 import json
 import re
 import sqlite3
@@ -28,7 +29,7 @@ import threading
 import traceback
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, unquote
 
 sys.setrecursionlimit(10000)
 
@@ -142,6 +143,88 @@ CREATE TABLE IF NOT EXISTS payment_reports (          -- 到账/拒付回报幂�
   result TEXT NOT NULL,
   seq INTEGER NOT NULL, created_at TEXT NOT NULL,
   UNIQUE(line_id, result));
+
+-- ============================================================
+-- 无障碍导览设备: 借还 + 合装 + 故障追查 (同一套 SQLite/全局 seq)
+-- ============================================================
+CREATE TABLE IF NOT EXISTS device_items (             -- 按唯一序列号登记的两类配件, 初始在柜
+  sn TEXT PRIMARY KEY,                                -- 唯一序列号(柜台登记)
+  kind TEXT NOT NULL,                                 -- receiver 接收器 | controller 可拆控制器
+  status TEXT NOT NULL DEFAULT 'cabinet',             -- cabinet 在柜 | loaned 挂在未结清借单
+  loan_id INTEGER REFERENCES device_loans(id),         -- 当前唯一挂载的借单
+  registered_seq INTEGER NOT NULL,
+  created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS device_loans (             -- 借单(一张单 = 一位访客 + 实际交出的一对)
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  loan_no TEXT UNIQUE,                                -- LOAN-0001 (插入后按 id 回填)
+  visitor_name TEXT NOT NULL,                         -- 访客(技术员要联系的人)
+  visitor_contact TEXT,                               -- 联系方式(电话等)
+  status TEXT NOT NULL DEFAULT 'active',              -- active 未结清 | settled 已全部归还
+  created_seq INTEGER,
+  created_at TEXT NOT NULL,
+  settled_at TEXT);
+CREATE TABLE IF NOT EXISTS device_loan_items (        -- 借单与序列号的挂载/卸下台账
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  loan_id INTEGER NOT NULL REFERENCES device_loans(id),
+  sn TEXT NOT NULL REFERENCES device_items(sn),
+  kind TEXT NOT NULL,
+  attached_seq INTEGER NOT NULL,                      -- 挂上(开单/换件新件)的全局 seq
+  detached_seq INTEGER,                               -- 卸下(归还/换出旧件)的全局 seq; NULL=仍挂单
+  detach_reason TEXT,                                 -- return | replace
+  UNIQUE(loan_id, sn));
+CREATE INDEX IF NOT EXISTS idx_dli_loan_attached ON device_loan_items(loan_id, detached_seq);
+CREATE TABLE IF NOT EXISTS device_assemblies (        -- 每次开单/换件实际配成的一对, 各有合装编号
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  assembly_no TEXT UNIQUE,                            -- ASM-0001
+  seq INTEGER NOT NULL UNIQUE,                        -- 产生该合装的成功写操作全局 seq(登记先后)
+  loan_id INTEGER NOT NULL REFERENCES device_loans(id),
+  kind TEXT NOT NULL,                                 -- loan 开单配成 | replace 换件配成
+  receiver_sn TEXT NOT NULL,
+  controller_sn TEXT NOT NULL,
+  source_op_id TEXT,
+  created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_dasm_loan ON device_assemblies(loan_id);
+CREATE TABLE IF NOT EXISTS device_returns (           -- 分次归还流水(归还不产生合装)
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  loan_id INTEGER NOT NULL REFERENCES device_loans(id),
+  sn TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  op_id TEXT,
+  created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS device_replacements (      -- 历次实际换件(同笔验收旧件+交出同类新件)
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  loan_id INTEGER NOT NULL REFERENCES device_loans(id),
+  old_sn TEXT NOT NULL,                              -- 验收回柜、仍挂该单的旧件
+  new_sn TEXT NOT NULL,                              -- 交出的同类新件
+  retained_sn TEXT NOT NULL,                          -- 新组合中保留的另一类旧件
+  assembly_id INTEGER NOT NULL REFERENCES device_assemblies(id),  -- 换完后的新合装
+  seq INTEGER NOT NULL,
+  op_id TEXT, note TEXT,
+  created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_drep_loan ON device_replacements(loan_id);
+CREATE TABLE IF NOT EXISTS device_faults (            -- 以一次已发生合装为起点登记的一宗故障
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  fault_no TEXT UNIQUE,                               -- FLT-0001
+  anchor_assembly_id INTEGER NOT NULL REFERENCES device_assemblies(id),
+  note TEXT, technician TEXT,
+  registered_seq INTEGER,
+  op_id TEXT,
+  created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS device_resets (            -- 对实际在柜单件的配置复位(解除该件截至复位的影响)
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  reset_no TEXT UNIQUE,                               -- RST-0001
+  sn TEXT NOT NULL REFERENCES device_items(sn),
+  seq INTEGER NOT NULL UNIQUE,
+  op_id TEXT, note TEXT, technician TEXT,
+  created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS device_op_records (        -- 调用方办理号幂等台账(与业务同事务落盘)
+  op_id TEXT PRIMARY KEY,
+  endpoint TEXT NOT NULL,
+  content_hash TEXT NOT NULL,                         -- 同号同内容判定
+  request_json TEXT NOT NULL,
+  status INTEGER NOT NULL,                            -- 原办理 HTTP 状态
+  response_json TEXT NOT NULL,                        -- 原办理结果
+  created_at TEXT NOT NULL);
 """
 
 # ---------------------------------------------------------------- 基础工具
@@ -1795,9 +1878,1148 @@ def op_report_batch_results(batch_no, body):
                  "batch": view}
 
 
+# ================================================================ 无障碍导览设备: 借还与故障追查
+#
+# 一套导览设备 = 一只接收器(receiver) + 一只可拆控制器(controller), 两件合装可能
+# 互相带入错误导览配置。本域只记录现场办理, 不接真实设备:
+#   * 柜台按唯一序列号登记两类配件, 初始在柜; 开借单指定访客与实际交出的一对编号;
+#   * 借单可分次归还; 换件在同一笔操作里验收仍挂在该借单上的旧件并交出同类新件,
+#     换完必须仍是一对(接收器+控制器), 失败整笔不生效;
+#   * 每次开单/换件实际配成的一对都有自己的合装编号(ASM); 归还不产生合装;
+#   * 一件配件任一时刻只能在柜或挂在一张未结清借单上;
+#   * 只有"在柜且当前未受任何故障影响"的配件可交出; 换件新组合中保留的旧件也
+#     必须未受影响; 受影响件照常接收归还, 但立即拦截后续发放;
+#   * 关馆(复用 /museum 的 closed 态)后停止开单与换件(423), 归还与故障登记/复位
+#     仍可办理;
+#   * 故障以一次已发生合装为起点: 锚点合装两件均视为受该故障影响; 此后按服务
+#     成功登记的全局 seq 顺序重放: 某合装参与件中至少一件仍受影响 -> 合装后两件
+#     都受影响; 复位只对实际在柜的单件登记, 解除该件截至本次复位带入的影响,
+#     不清除其他件、不抹去历史受影响合装; 一件可同时受多宗故障; 晚登记的故障
+#     也按原来的合装/复位顺序重放追查;
+#   * 每个写操作接收调用方办理号 op_id: 同号同内容重送取原办理结果, 同号改内容
+#     报 409; 办理台账与业务变更同一事务落 SQLite, 重启后仍可查账、继续办理。
+
+DEVICE_KINDS = ("receiver", "controller")
+DEVICE_KIND_LABEL = {"receiver": "接收器", "controller": "可拆控制器"}
+OP_ID_KEYS = ("op_id", "op_no", "operation_id", "operation_no",
+              "request_id", "idempotency_key", "biz_op_no", "handle_no", "办理号")
+OP_ID_HEADERS = ("X-Op-Id", "X-Op-No", "X-Operation-Id", "X-Operation-No",
+                 "X-Request-Id", "X-Idempotency-Key", "X-Handle-No")
+DEVICE_PREFIX_RE = re.compile(
+    r"^/(?:devices?|guide[-_]?devices?|accessibility[-_]?devices?|aids?|daoju|shebei)(?=/|$)")
+DEVICE_TOP_ROOTS = ("items", "loans", "assemblies", "faults", "resets",
+                    "desk", "overview", "device-ops", "ops")
+
+
+def _pick(body, *keys):
+    if not isinstance(body, dict):
+        return None
+    for k in keys:
+        if k in body and body[k] is not None:
+            return body[k]
+    return None
+
+
+def _opt_str(body, *keys):
+    v = _pick(body, *keys)
+    if isinstance(v, str) and v.strip():
+        return v.strip()
+    return None
+
+
+def extract_op_id(body, headers=None):
+    v = _pick(body, *OP_ID_KEYS)
+    if isinstance(v, str) and v.strip():
+        return v.strip()
+    if headers is not None:
+        for h in OP_ID_HEADERS:
+            try:
+                hv = headers.get(h)
+            except Exception:  # noqa: BLE001
+                hv = None
+            if hv and str(hv).strip():
+                return str(hv).strip()
+    return None
+
+
+def norm_kind(v):
+    if v is None:
+        raise ApiError(400, "bad_kind",
+                        "必须指定配件类型 kind: receiver(接收器) 或 controller(可拆控制器)")
+    s = str(v).strip().lower()
+    if s in ("receiver", "rx", "r", "receiver_device", "receiver-unit",
+             "接收器", "接收端", "接收机", "接收"):
+        return "receiver"
+    if s in ("controller", "ctrl", "c", "control", "controller_device",
+             "controller-unit", "kechaikongzhiqi", "控制器", "可拆控制器",
+             "遥控器", "控制端", "控制"):
+        return "controller"
+    raise ApiError(400, "bad_kind",
+                   f"未知配件类型 {v!r}; 只接受 receiver/controller(接收器/可拆控制器)")
+
+
+def norm_sn(v, field="serial_no"):
+    if isinstance(v, dict):
+        v = v.get("serial_no") or v.get("sn") or v.get("serial")
+    if not isinstance(v, str) or not v.strip():
+        raise ApiError(400, "bad_serial", f"字段 {field} 必须是非空序列号字符串")
+    return v.strip()
+
+
+def device_content_hash(endpoint, body):
+    raw = json.dumps(body or {}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(f"{endpoint}\n{raw}".encode("utf-8")).hexdigest()
+
+
+def device_write(op_id, endpoint, body, work):
+    """办理号幂等包装: 同号同内容 -> 原结果(不重复生效); 同号异内容 -> 409;
+    业务变更与办理台账在同一个 BEGIN IMMEDIATE 事务里提交, 失败整笔回滚。"""
+    chash = device_content_hash(endpoint, body)
+    if op_id:
+        rec = DB.execute(
+            "SELECT status, response_json, content_hash, endpoint FROM device_op_records"
+            " WHERE op_id=?", (op_id,)).fetchone()
+        if rec is not None:
+            if rec["content_hash"] != chash:
+                raise ApiError(409, "op_id_conflict",
+                               "该办理号已用于不同内容; 同号同内容重送才返回原办理结果",
+                               {"op_id": op_id, "original_endpoint": rec["endpoint"],
+                                "original_status": rec["status"]})
+            obj = json.loads(rec["response_json"])
+            if isinstance(obj, dict):
+                obj["idempotent"] = True
+                obj["idempotent_replay"] = True
+                obj["op_id"] = op_id
+            return rec["status"], obj
+    with tx():
+        status, obj = work()
+        if op_id:
+            DB.execute(
+                "INSERT INTO device_op_records(op_id, endpoint, content_hash, request_json,"
+                " status, response_json, created_at) VALUES(?,?,?,?,?,?,?)",
+                (op_id, endpoint, chash,
+                 json.dumps(body or {}, ensure_ascii=False), status,
+                 json.dumps(obj, ensure_ascii=False), now()))
+    if isinstance(obj, dict) and op_id:
+        obj["op_id"] = op_id
+    return status, obj
+
+
+# ------------------------------------------------------------ 设备域: 解析与视图
+
+def get_device_item(sn):
+    r = DB.execute("SELECT * FROM device_items WHERE sn=?", (sn,)).fetchone()
+    if r is None:
+        raise ApiError(404, "device_item_not_found", f"配件序列号 {sn!r} 未登记")
+    return r
+
+
+def resolve_device_id(key, table, no_col, prefixes):
+    """把 LOAN-0001 / LD-1 / L-1 / 纯数字主键 / 原始编号 解析成 INTEGER 主键。"""
+    if isinstance(key, int) and not isinstance(key, bool):
+        return key
+    s = str(key).strip()
+    if s.isdigit():
+        return int(s)
+    m = re.fullmatch(r"([A-Za-z]+)-?(\d+)", s)
+    if m and m.group(1).upper() in prefixes:
+        return int(m.group(2))
+    row = DB.execute(f"SELECT id FROM {table} WHERE {no_col}=?", (s,)).fetchone()
+    if row is not None:
+        return row["id"]
+    raise ApiError(404, "device_ref_not_found", f"{table} 标识 {s!r} 不存在")
+
+
+def get_loan_row(key):
+    lid = resolve_device_id(key, "device_loans", "loan_no", {"LOAN", "LD", "L"})
+    r = DB.execute("SELECT * FROM device_loans WHERE id=?", (lid,)).fetchone()
+    if r is None:
+        raise ApiError(404, "loan_not_found", f"借单 {key!r} 不存在")
+    return r
+
+
+def get_assembly_row(key):
+    aid = resolve_device_id(key, "device_assemblies", "assembly_no", {"ASM", "ASMSEMBLY", "A"})
+    r = DB.execute("SELECT * FROM device_assemblies WHERE id=?", (aid,)).fetchone()
+    if r is None:
+        raise ApiError(404, "assembly_not_found", f"合装 {key!r} 不存在")
+    return r
+
+
+def get_fault_row(key):
+    fid = resolve_device_id(key, "device_faults", "fault_no", {"FLT", "FAULT", "F"})
+    r = DB.execute("SELECT * FROM device_faults WHERE id=?", (fid,)).fetchone()
+    if r is None:
+        raise ApiError(404, "fault_not_found", f"故障 {key!r} 不存在")
+    return r
+
+
+def loan_current_items(lid):
+    return DB.execute(
+        "SELECT * FROM device_loan_items WHERE loan_id=? AND detached_seq IS NULL ORDER BY id",
+        (lid,)).fetchall()
+
+
+def device_timeline():
+    """故障重放时间线: 所有合装与复位按服务成功登记的全局 seq 合并排序。"""
+    entries = []
+    for a in DB.execute(
+            "SELECT id, assembly_no, seq, receiver_sn, controller_sn "
+            "FROM device_assemblies ORDER BY seq, id"):
+        entries.append({"kind": "assembly", "seq": a["seq"], "assembly_id": a["id"],
+                        "assembly_no": a["assembly_no"],
+                        "receiver_sn": a["receiver_sn"], "controller_sn": a["controller_sn"]})
+    for r in DB.execute(
+            "SELECT id, reset_no, seq, sn FROM device_resets ORDER BY seq, id"):
+        entries.append({"kind": "reset", "seq": r["seq"], "reset_id": r["id"],
+                        "reset_no": r["reset_no"], "sn": r["sn"]})
+    entries.sort(key=lambda e: (e["seq"], 0 if e["kind"] == "assembly" else 1))
+    return entries
+
+
+def trace_fault(fault, timeline=None):
+    """按原发生顺序重放一宗故障, 返回受影响合装(有序)、传播路径、复位点与当前仍受影响 SN。"""
+    anchor = DB.execute("SELECT * FROM device_assemblies WHERE id=?",
+                        (fault["anchor_assembly_id"],)).fetchone()
+    if anchor is None:
+        raise ApiError(500, "anchor_missing", "故障锚定的合装不存在(台账异常)")
+    if timeline is None:
+        timeline = device_timeline()
+    aff = {anchor["receiver_sn"]: True, anchor["controller_sn"]: True}
+    affected_ids = [anchor["id"]]
+    path = [{"stage": "anchor", "assembly_id": anchor["id"],
+             "assembly_no": anchor["assembly_no"], "seq": anchor["seq"],
+             "pair": [anchor["receiver_sn"], anchor["controller_sn"]],
+             "trigger_serials": [anchor["receiver_sn"], anchor["controller_sn"]],
+             "note": "登记为故障起点: 从这次合装起两件都视为带入错误配置"}]
+    reset_points = []
+    for e in timeline:
+        if e["seq"] <= anchor["seq"]:
+            continue
+        if e["kind"] == "reset":
+            if aff.get(e["sn"]):
+                reset_points.append({"reset_id": e["reset_id"], "reset_no": e["reset_no"],
+                                     "sn": e["sn"], "seq": e["seq"]})
+            # 复位解除该件截至本次复位带入的(本故障)影响
+            aff[e["sn"]] = False
+            continue
+        rsn, csn = e["receiver_sn"], e["controller_sn"]
+        triggers = [sn for sn in (rsn, csn) if aff.get(sn)]
+        if triggers:
+            affected_ids.append(e["assembly_id"])
+            path.append({"stage": "propagated", "assembly_id": e["assembly_id"],
+                         "assembly_no": e["assembly_no"], "seq": e["seq"],
+                         "pair": [rsn, csn], "trigger_serials": triggers,
+                         "note": "参与件中至少一件仍受本故障影响, 合装后两件都受影响"})
+            aff[rsn] = True
+            aff[csn] = True
+    current = sorted(sn for sn, v in aff.items() if v)
+    return {"anchor_assembly_id": anchor["id"],
+            "affected_assembly_ids": affected_ids,
+            "propagation_path": path, "reset_points": reset_points,
+            "current_affected": current}
+
+
+def device_all_traces():
+    faults = DB.execute("SELECT * FROM device_faults ORDER BY id").fetchall()
+    timeline = device_timeline()
+    traces = {f["id"]: trace_fault(f, timeline) for f in faults}
+    union = {}
+    for f in faults:
+        fno = f["fault_no"] or f"FLT-{f['id']:04d}"
+        for sn in traces[f["id"]]["current_affected"]:
+            union.setdefault(sn, []).append(fno)
+    return faults, traces, union
+
+
+def assembly_fault_map(faults, traces):
+    m = {}
+    for f in faults:
+        fno = f["fault_no"] or f"FLT-{f['id']:04d}"
+        for aid in traces[f["id"]]["affected_assembly_ids"]:
+            m.setdefault(aid, []).append(fno)
+    return m
+
+
+def item_view(row, affected_faults=None):
+    if affected_faults is None:
+        _, _, union = device_all_traces()
+        affected_faults = union.get(row["sn"], [])
+    loan_no = None
+    if row["loan_id"]:
+        lr = DB.execute("SELECT loan_no FROM device_loans WHERE id=?",
+                        (row["loan_id"],)).fetchone()
+        if lr:
+            loan_no = lr["loan_no"]
+    affected = bool(affected_faults)
+    return {
+        "serial_no": row["sn"], "sn": row["sn"],
+        "kind": row["kind"], "kind_label": DEVICE_KIND_LABEL[row["kind"]],
+        "status": row["status"],
+        "custody": "在柜" if row["status"] == "cabinet" else "挂在未结清借单上",
+        "in_cabinet": row["status"] == "cabinet",
+        "loan_id": row["loan_id"], "loan_no": loan_no,
+        "lendable": row["status"] == "cabinet" and not affected,
+        "affected": affected,
+        "affected_faults": list(affected_faults),
+        "registered_seq": row["registered_seq"],
+        "registered_at": row["created_at"],
+    }
+
+
+def assembly_view(a, affected_faults=None):
+    d = {
+        "assembly_id": a["id"], "assembly_no": a["assembly_no"], "seq": a["seq"],
+        "loan_id": a["loan_id"], "kind": a["kind"],
+        "kind_label": "开单配成" if a["kind"] == "loan" else "换件配成",
+        "receiver_sn": a["receiver_sn"], "controller_sn": a["controller_sn"],
+        "pair": [a["receiver_sn"], a["controller_sn"]],
+        "source_op_id": a["source_op_id"], "created_at": a["created_at"],
+        "affected_by_faults": list(affected_faults or []),
+    }
+    lr = DB.execute(
+        "SELECT loan_no, visitor_name, visitor_contact, status FROM device_loans WHERE id=?",
+        (a["loan_id"],)).fetchone()
+    if lr:
+        d["loan"] = {"loan_id": a["loan_id"], "loan_no": lr["loan_no"],
+                     "visitor_name": lr["visitor_name"],
+                     "visitor_contact": lr["visitor_contact"], "status": lr["status"]}
+    return d
+
+
+def loan_summary(lr, union=None):
+    if union is None:
+        _, _, union = device_all_traces()
+    cur = loan_current_items(lr["id"])
+    return {
+        "loan_id": lr["id"], "loan_no": lr["loan_no"],
+        "visitor_name": lr["visitor_name"], "visitor_contact": lr["visitor_contact"],
+        "visitor": {"name": lr["visitor_name"], "contact": lr["visitor_contact"]},
+        "status": lr["status"], "created_at": lr["created_at"], "settled_at": lr["settled_at"],
+        "open_seq": lr["created_seq"],
+        "outstanding_count": len(cur),
+        "current_serials": [li["sn"] for li in cur],
+        "current_serials_detail": [
+            item_view(get_device_item(li["sn"]), union.get(li["sn"], [])) for li in cur],
+        "assembly_count": DB.execute(
+            "SELECT COUNT(*) AS c FROM device_assemblies WHERE loan_id=?",
+            (lr["id"],)).fetchone()["c"],
+        "replacement_count": DB.execute(
+            "SELECT COUNT(*) AS c FROM device_replacements WHERE loan_id=?",
+            (lr["id"],)).fetchone()["c"],
+    }
+
+
+def loan_detail(lr, union=None):
+    if union is None:
+        _, _, union = device_all_traces()
+    cur = loan_current_items(lr["id"])
+    current_serials = [item_view(get_device_item(li["sn"]), union.get(li["sn"], []))
+                       for li in cur]
+    returns = [{"sn": r["sn"], "seq": r["seq"], "at": r["created_at"], "op_id": r["op_id"]}
+               for r in DB.execute(
+                   "SELECT * FROM device_returns WHERE loan_id=? ORDER BY seq, id",
+                   (lr["id"],)).fetchall()]
+    replacements = []
+    for rp in DB.execute(
+            "SELECT * FROM device_replacements WHERE loan_id=? ORDER BY seq, id",
+            (lr["id"],)).fetchall():
+        ar = DB.execute("SELECT assembly_no FROM device_assemblies WHERE id=?",
+                        (rp["assembly_id"],)).fetchone()
+        replacements.append({
+            "replacement_id": rp["id"], "seq": rp["seq"], "at": rp["created_at"],
+            "old_serial_no": rp["old_sn"], "new_serial_no": rp["new_sn"],
+            "retained_serial_no": rp["retained_sn"],
+            "assembly_id": rp["assembly_id"],
+            "assembly_no": ar["assembly_no"] if ar else None,
+            "op_id": rp["op_id"], "note": rp["note"]})
+    assemblies = [assembly_view(a) for a in DB.execute(
+        "SELECT * FROM device_assemblies WHERE loan_id=? ORDER BY seq, id",
+        (lr["id"],)).fetchall()]
+    return {
+        "loan_id": lr["id"], "loan_no": lr["loan_no"],
+        "visitor": {"name": lr["visitor_name"], "contact": lr["visitor_contact"]},
+        "visitor_name": lr["visitor_name"], "visitor_contact": lr["visitor_contact"],
+        "status": lr["status"], "open_seq": lr["created_seq"],
+        "created_at": lr["created_at"], "settled_at": lr["settled_at"],
+        "current_serials": current_serials,          # 仍应归还的序列号(含当前保管/可借状态)
+        "outstanding_count": len(cur),
+        "return_history": returns,                   # 历次归还
+        "replacement_history": replacements,         # 历次实际换件
+        "assemblies": assemblies,                    # 历次实际配成的合装(开单 + 换件)
+        "museum_open": is_open(),
+    }
+
+
+def fault_summary(fr, traces=None):
+    if traces is None:
+        _, traces, _ = device_all_traces()
+    tr = traces[fr["id"]]
+    anchor = DB.execute("SELECT assembly_no FROM device_assemblies WHERE id=?",
+                        (fr["anchor_assembly_id"],)).fetchone()
+    return {
+        "fault_id": fr["id"], "fault_no": fr["fault_no"],
+        "anchor_assembly_id": fr["anchor_assembly_id"],
+        "anchor_assembly_no": anchor["assembly_no"] if anchor else None,
+        "note": fr["note"], "technician": fr["technician"],
+        "registered_seq": fr["registered_seq"], "created_at": fr["created_at"],
+        "affected_assembly_count": len(tr["affected_assembly_ids"]),
+        "current_affected_count": len(tr["current_affected"]),
+        "current_affected_serials": tr["current_affected"],
+    }
+
+
+def fault_detail(fr, faults=None, traces=None, union=None, asm_map=None):
+    if traces is None or union is None or faults is None or asm_map is None:
+        faults, traces, union = device_all_traces()
+        asm_map = assembly_fault_map(faults, traces)
+    tr = traces[fr["id"]]
+    anchor = DB.execute("SELECT * FROM device_assemblies WHERE id=?",
+                        (fr["anchor_assembly_id"],)).fetchone()
+    asm_rows = [DB.execute("SELECT * FROM device_assemblies WHERE id=?", (aid,)).fetchone()
+                for aid in tr["affected_assembly_ids"]]
+    assemblies = [assembly_view(a, asm_map.get(a["id"], [])) for a in asm_rows]
+    loan_order, loan_ids = [], []
+    for a in asm_rows:
+        if a["loan_id"] not in loan_order:
+            loan_order.append(a["loan_id"])
+    affected_loans = []
+    for lid in loan_order:
+        lr = DB.execute("SELECT * FROM device_loans WHERE id=?", (lid,)).fetchone()
+        if lr:
+            affected_loans.append(loan_summary(lr, union))   # 含已归还/已结清借单与访客联系方式
+    current_serials = [item_view(get_device_item(sn), union.get(sn, []))
+                       for sn in tr["current_affected"]]
+    return {
+        "fault_id": fr["id"], "fault_no": fr["fault_no"],
+        "note": fr["note"], "technician": fr["technician"],
+        "registered_seq": fr["registered_seq"], "created_at": fr["created_at"],
+        "anchor_assembly": assembly_view(anchor, asm_map.get(anchor["id"], [])) if anchor else None,
+        "affected_assembly_count": len(assemblies),
+        "affected_assemblies": assemblies,
+        "affected_loans": affected_loans,
+        "contact_visitors": [
+            {"loan_no": ls["loan_no"], "visitor_name": ls["visitor_name"],
+             "visitor_contact": ls["visitor_contact"], "loan_status": ls["status"],
+             "current_serials": ls["current_serials"]} for ls in affected_loans
+            if ls["visitor_contact"] or ls["status"] == "active"],
+        "current_affected_serials": current_serials,
+        "propagation_path": tr["propagation_path"],
+        "reset_points": tr["reset_points"],
+        "rule_note": "锚定合装两件均受影响; 其后合装任一件仍受本故障影响则两件同受; "
+                     "复位只解除该件截至复位带入的影响, 不清除他件, 不抹去历史受影响合装",
+    }
+
+
+def device_desk_view():
+    _, _, union = device_all_traces()
+    counts = {
+        "items_total": DB.execute("SELECT COUNT(*) AS c FROM device_items").fetchone()["c"],
+        "in_cabinet": DB.execute(
+            "SELECT COUNT(*) AS c FROM device_items WHERE status='cabinet'").fetchone()["c"],
+        "loaned": DB.execute(
+            "SELECT COUNT(*) AS c FROM device_items WHERE status='loaned'").fetchone()["c"],
+        "lendable": sum(1 for r in DB.execute("SELECT sn,status FROM device_items")
+                        if r["status"] == "cabinet" and r["sn"] not in union),
+        "affected_current": len(union),
+        "active_loans": DB.execute(
+            "SELECT COUNT(*) AS c FROM device_loans WHERE status='active'").fetchone()["c"],
+        "settled_loans": DB.execute(
+            "SELECT COUNT(*) AS c FROM device_loans WHERE status='settled'").fetchone()["c"],
+        "assemblies": DB.execute("SELECT COUNT(*) AS c FROM device_assemblies").fetchone()["c"],
+        "faults": DB.execute("SELECT COUNT(*) AS c FROM device_faults").fetchone()["c"],
+        "resets": DB.execute("SELECT COUNT(*) AS c FROM device_resets").fetchone()["c"],
+        "op_records": DB.execute("SELECT COUNT(*) AS c FROM device_op_records").fetchone()["c"],
+    }
+    closed_at = DB.execute("SELECT v FROM meta WHERE k='closed_at'").fetchone()
+    return {"service": "accessibility-guide-device-desk", "open": is_open(),
+            "closed": not is_open(),
+            "closed_at": closed_at["v"] if closed_at else None,
+            "counts": counts,
+            "rules": {
+                "open_loan_and_replace": "开馆可办; 关馆后返回 423 museum_closed",
+                "returns": "关馆后仍可分次归还, 受影响件照常接收",
+                "fault_and_reset": "关馆后仍可登记故障与在柜单件复位",
+                "issuance": "仅在柜且当前不受任何故障影响的配件可交出; 换件保留旧件同样须未受影响",
+                "pair_invariant": "每次开单/换件后必须是一只接收器+一只控制器, 各生成合装编号",
+                "idempotency": "写操作带 op_id; 同号同内容取原结果, 同号异内容 409"}}
+
+
+# ------------------------------------------------------------ 设备域: 写操作工作体(事务内)
+
+def parse_visitor(body):
+    v = body.get("visitor") if isinstance(body, dict) else None
+    if isinstance(v, dict):
+        name = _opt_str(v, "name", "visitor_name", "姓名", "访客")
+        contact = _opt_str(v, "contact", "phone", "tel", "mobile", "telephone",
+                           "contact_phone", "visitor_contact")
+    else:
+        name = _opt_str(body, "visitor_name", "visitor", "name", "guest_name", "访客姓名", "访客")
+        contact = _opt_str(body, "visitor_contact", "contact", "phone", "telephone",
+                           "mobile", "visitor_phone")
+    if not name:
+        raise ApiError(400, "bad_visitor",
+                       "开借单必须指定访客: visitor_name(或 visitor={name,contact})")
+    return name, contact
+
+
+def parse_pair_sns(body):
+    pair = body.get("pair") if isinstance(body, dict) else None
+    src = pair if isinstance(pair, dict) else body
+    r = _pick(src, "receiver_sn", "receiver_serial_no", "receiver_serial",
+              "receiver_sn_no", "rx_sn", "receiver")
+    c = _pick(src, "controller_sn", "controller_serial_no", "controller_serial",
+              "controller_sn_no", "ctrl_sn", "controller")
+    rsn = norm_sn(r, "receiver_sn") if r is not None else None
+    csn = norm_sn(c, "controller_sn") if c is not None else None
+    if not rsn or not csn:
+        raise ApiError(400, "bad_pair",
+                       "开借单必须给出实际交出的一对编号: receiver_sn(接收器) 与 "
+                       "controller_sn(可拆控制器)")
+    if rsn == csn:
+        raise ApiError(400, "bad_pair", "接收器与控制器必须是两只不同的序列号")
+    return rsn, csn
+
+
+def parse_return_sns(body):
+    raw = _pick(body, "serial_numbers", "serial_number", "serials", "sns",
+                "serial_list", "items", "returns")
+    if raw is None:
+        single = _pick(body, "serial_no", "sn", "serial")
+        raw = [single] if single is not None else []
+    if isinstance(raw, (str, int)):
+        raw = [raw]
+    if not isinstance(raw, list) or not raw:
+        raise ApiError(400, "bad_returns",
+                       "归还必须给出 serial_numbers 非空数组(也接受 serial_no 单个)")
+    out = []
+    for x in raw:
+        if isinstance(x, dict):
+            x = x.get("serial_no") or x.get("sn") or x.get("serial")
+        sn = norm_sn(x, "serial_numbers[]")
+        if sn not in out:
+            out.append(sn)
+    return out
+
+
+def work_register_item(body, op_id):
+    sn = norm_sn(_pick(body, "serial_no", "sn", "serial", "serialNumber",
+                       "serial_number", "序列号"), "serial_no")
+    kind = norm_kind(_pick(body, "kind", "type", "device_type", "category", "配件类型"))
+    note = _opt_str(body, "note", "remark", "备注")
+    operator = _opt_str(body, "operator", "clerk", "by", "registered_by", "经办") or "counter"
+    if DB.execute("SELECT 1 FROM device_items WHERE sn=?", (sn,)).fetchone():
+        raise ApiError(409, "serial_exists", f"序列号 {sn} 已登记, 不可重复登记",
+                       {"serial_no": sn, "item": item_view(get_device_item(sn))})
+    seq = log_event("device_item_registered",
+                    {"serial_no": sn, "kind": kind, "kind_label": DEVICE_KIND_LABEL[kind],
+                     "operator": operator, "note": note, "op_id": op_id})
+    DB.execute("INSERT INTO device_items(sn,kind,status,loan_id,registered_seq,created_at)"
+               " VALUES(?,?, 'cabinet', NULL, ?, ?)",
+               (sn, kind, seq, now()))
+    return 201, {"seq": seq, "item": item_view(get_device_item(sn)),
+                 "message": f"配件 {sn}({DEVICE_KIND_LABEL[kind]}) 已登记, 初始在柜"}
+
+
+def _issuable_blocked(row, union):
+    """返回该件不可交出的原因列表(在柜 + 未受影响 才可交出)。"""
+    problems = []
+    if row["status"] != "cabinet":
+        loan_no = None
+        if row["loan_id"]:
+            lr = DB.execute("SELECT loan_no FROM device_loans WHERE id=?",
+                            (row["loan_id"],)).fetchone()
+            loan_no = lr["loan_no"] if lr else None
+        problems.append({"serial_no": row["sn"], "reason": "not_in_cabinet",
+                         "status": row["status"], "loan_no": loan_no})
+    faults = union.get(row["sn"], [])
+    if faults:
+        problems.append({"serial_no": row["sn"], "reason": "fault_affected",
+                         "affected_faults": faults})
+    return problems
+
+
+def work_open_loan(body, op_id):
+    require_open()
+    name, contact = parse_visitor(body)
+    rsn, csn = parse_pair_sns(body)
+    operator = _opt_str(body, "operator", "clerk", "by", "经办") or "counter"
+    ri, ci = get_device_item(rsn), get_device_item(csn)
+    if ri["kind"] != "receiver":
+        raise ApiError(409, "kind_mismatch",
+                       f"{rsn} 登记为{DEVICE_KIND_LABEL[ri['kind']]}, 不能作为接收器交出",
+                       {"serial_no": rsn, "expected": "receiver", "actual": ri["kind"]})
+    if ci["kind"] != "controller":
+        raise ApiError(409, "kind_mismatch",
+                       f"{csn} 登记为{DEVICE_KIND_LABEL[ci['kind']]}, 不能作为可拆控制器交出",
+                       {"serial_no": csn, "expected": "controller", "actual": ci["kind"]})
+    _, _, union = device_all_traces()
+    blocked = _issuable_blocked(ri, union) + _issuable_blocked(ci, union)
+    if blocked:
+        raise ApiError(409, "pair_not_issuable",
+                       "实际交出的一对中存在不可发放配件(不在柜或当前受故障影响); "
+                       "整笔开单不生效, 未生成借单与合装",
+                       {"blocked": blocked})
+    ts = now()
+    lcur = DB.execute(
+        "INSERT INTO device_loans(loan_no,visitor_name,visitor_contact,status,"
+        "created_seq,created_at) VALUES(NULL,?,?, 'active', NULL, ?)",
+        (name, contact, ts))
+    lid = lcur.lastrowid
+    loan_no = f"LOAN-{lid:04d}"
+    DB.execute("UPDATE device_loans SET loan_no=? WHERE id=?", (loan_no, lid))
+    seq = log_event("device_loan_opened",
+                    {"loan_id": lid, "loan_no": loan_no, "visitor_name": name,
+                     "visitor_contact": contact, "receiver_sn": rsn, "controller_sn": csn,
+                     "operator": operator, "op_id": op_id})
+    acur = DB.execute(
+        "INSERT INTO device_assemblies(assembly_no,seq,loan_id,kind,receiver_sn,"
+        "controller_sn,source_op_id,created_at) VALUES(NULL,?,?, 'loan', ?,?,?,?)",
+        (seq, lid, rsn, csn, op_id, ts))
+    aid = acur.lastrowid
+    asm_no = f"ASM-{aid:04d}"
+    DB.execute("UPDATE device_assemblies SET assembly_no=? WHERE id=?", (asm_no, aid))
+    DB.execute("UPDATE events SET payload_json=? WHERE seq=?", (json.dumps({
+        "type": "device_loan_opened", "loan_id": lid, "loan_no": loan_no,
+        "visitor_name": name, "visitor_contact": contact,
+        "receiver_sn": rsn, "controller_sn": csn, "assembly_id": aid,
+        "assembly_no": asm_no, "operator": operator, "op_id": op_id},
+        ensure_ascii=False), seq))
+    for sn, kind in ((rsn, "receiver"), (csn, "controller")):
+        DB.execute("INSERT INTO device_loan_items(loan_id,sn,kind,attached_seq)"
+                   " VALUES(?,?,?,?)", (lid, sn, kind, seq))
+        DB.execute("UPDATE device_items SET status='loaned', loan_id=? WHERE sn=?",
+                   (lid, sn))
+    DB.execute("UPDATE device_loans SET created_seq=? WHERE id=?", (seq, lid))
+    lr = DB.execute("SELECT * FROM device_loans WHERE id=?", (lid,)).fetchone()
+    ar = DB.execute("SELECT * FROM device_assemblies WHERE id=?", (aid,)).fetchone()
+    return 201, {"seq": seq, "loan": loan_detail(lr), "assembly": assembly_view(ar),
+                 "loan_no": loan_no, "assembly_no": asm_no,
+                 "message": f"借单 {loan_no} 已开(访客 {name}), 实际配成合装 {asm_no}"}
+
+
+def work_return_loan(key, body, op_id):
+    lr = get_loan_row(key)
+    if lr["status"] == "settled":
+        raise ApiError(409, "loan_settled",
+                       f"借单 {lr['loan_no']} 已结清, 没有仍应归还的序列号",
+                       {"loan_no": lr["loan_no"]})
+    sns = parse_return_sns(body)
+    attached = {li["sn"]: li for li in loan_current_items(lr["id"])}
+    missing = [sn for sn in sns if sn not in attached]
+    if missing:
+        raise ApiError(409, "serial_not_on_loan",
+                       "以下序列号当前不挂在该借单上(可能已归还或已在换件中换回); "
+                       "整笔归还不生效",
+                       {"loan_no": lr["loan_no"], "not_attached": missing,
+                        "outstanding": sorted(attached)})
+    operator = _opt_str(body, "operator", "clerk", "by", "经办") or "counter"
+    ts = now()
+    seq = log_event("device_returned",
+                    {"loan_id": lr["id"], "loan_no": lr["loan_no"],
+                     "serial_numbers": sns, "operator": operator, "op_id": op_id,
+                     "note": "归还不产生合装, 也不解除故障配置影响"})
+    for sn in sns:
+        DB.execute(
+            "UPDATE device_loan_items SET detached_seq=?, detach_reason='return' "
+            "WHERE loan_id=? AND sn=? AND detached_seq IS NULL",
+            (seq, lr["id"], sn))
+        DB.execute("INSERT INTO device_returns(loan_id,sn,seq,op_id,created_at)"
+                   " VALUES(?,?,?,?,?)", (lr["id"], sn, seq, op_id, ts))
+        # 受影响件也照常接收回柜; 故障影响由重放/复位决定, 归还不清影响
+        DB.execute("UPDATE device_items SET status='cabinet', loan_id=NULL WHERE sn=?",
+                   (sn,))
+    remaining = DB.execute(
+        "SELECT COUNT(*) AS c FROM device_loan_items WHERE loan_id=? AND detached_seq IS NULL",
+        (lr["id"],)).fetchone()["c"]
+    settled = remaining == 0
+    if settled:
+        DB.execute("UPDATE device_loans SET status='settled', settled_at=? WHERE id=?",
+                   (ts, lr["id"]))
+    lr2 = DB.execute("SELECT * FROM device_loans WHERE id=?", (lr["id"],)).fetchone()
+    returned_views = [item_view(get_device_item(sn)) for sn in sns]
+    return 200, {"seq": seq, "loan": loan_detail(lr2), "returned": returned_views,
+                 "returned_serials": sns, "settled": settled,
+                 "remaining_outstanding": remaining,
+                 "message": ("借单已全部归还并结清" if settled
+                             else f"已归还 {len(sns)} 件, 借单仍未结清, 还应归还 {remaining} 件")}
+
+
+def work_replace_loan(key, body, op_id):
+    require_open()
+    lr = get_loan_row(key)
+    if lr["status"] != "active":
+        raise ApiError(409, "loan_not_active",
+                       f"借单 {lr['loan_no']} 当前状态为 {lr['status']}, 不能换件",
+                       {"loan_no": lr["loan_no"], "status": lr["status"]})
+    old_sn = norm_sn(_pick(body, "old_serial_no", "old_sn", "old_serial", "old_device",
+                           "old", "旧件序列号"), "old_serial_no")
+    new_sn = norm_sn(_pick(body, "new_serial_no", "new_sn", "new_serial", "new_device",
+                           "new", "新件序列号"), "new_serial_no")
+    note = _opt_str(body, "reason", "note", "换件原因")
+    operator = _opt_str(body, "operator", "clerk", "by", "经办") or "counter"
+    if old_sn == new_sn:
+        raise ApiError(400, "same_serial", "换件的旧件与新件不能是同一序列号")
+    old_item = get_device_item(old_sn)
+    new_item = get_device_item(new_sn)
+    if old_item["kind"] != new_item["kind"]:
+        raise ApiError(409, "kind_mismatch",
+                       f"换件必须同类: 旧件 {old_sn} 是{DEVICE_KIND_LABEL[old_item['kind']]}, "
+                       f"新件 {new_sn} 是{DEVICE_KIND_LABEL[new_item['kind']]}",
+                       {"old_kind": old_item["kind"], "new_kind": new_item["kind"]})
+    attached_rows = loan_current_items(lr["id"])
+    attached = {li["sn"]: li for li in attached_rows}
+    if old_sn not in attached:
+        raise ApiError(409, "old_not_on_loan",
+                       "换件验收的旧件必须仍挂在该借单上",
+                       {"loan_no": lr["loan_no"], "old_serial_no": old_sn,
+                        "outstanding": sorted(attached)})
+    others = [li for li in attached_rows if li["sn"] != old_sn]
+    # 换完必须是一对: 换前该单须恰挂旧件 + 另一类保留件
+    if len(attached_rows) != 2 or len(others) != 1 or others[0]["kind"] == old_item["kind"]:
+        raise ApiError(409, "replace_requires_pair",
+                       "换件在同一笔操作里验收旧件并交出同类新件, 换完必须仍是一只接收器+一只"
+                       "控制器的一对; 借单上须仍挂着另一类的保留旧件(若另一半已分次归还, "
+                       "请先归还结清后另开借单)",
+                       {"loan_no": lr["loan_no"],
+                        "current_serials": [li["sn"] for li in attached_rows]})
+    retained_sn = others[0]["sn"]
+    retained_item = get_device_item(retained_sn)
+    _, _, union = device_all_traces()
+    blocked = []
+    if new_item["status"] != "cabinet":
+        lr_new = DB.execute("SELECT loan_no FROM device_loans WHERE id=?",
+                            (new_item["loan_id"],)).fetchone() if new_item["loan_id"] else None
+        blocked.append({"serial_no": new_sn, "reason": "new_not_in_cabinet",
+                        "loan_no": lr_new["loan_no"] if lr_new else None})
+    if union.get(new_sn):
+        blocked.append({"serial_no": new_sn, "reason": "new_fault_affected",
+                        "affected_faults": union[new_sn]})
+    if union.get(retained_sn):
+        blocked.append({"serial_no": retained_sn, "reason": "retained_fault_affected",
+                        "affected_faults": union[retained_sn]})
+    if blocked:
+        raise ApiError(409, "replace_blocked",
+                       "交出的新件必须在柜且未受故障影响, 新组合中保留的旧件也必须未受影响; "
+                       "整笔换件不生效(旧件仍挂单, 新件不出柜)",
+                       {"blocked": blocked})
+    ts = now()
+    seq = log_event("device_replaced",
+                    {"loan_id": lr["id"], "loan_no": lr["loan_no"], "old_sn": old_sn,
+                     "new_sn": new_sn, "retained_sn": retained_sn, "note": note,
+                     "operator": operator, "op_id": op_id})
+    rsn = new_sn if new_item["kind"] == "receiver" else retained_sn
+    csn = new_sn if new_item["kind"] == "controller" else retained_sn
+    acur = DB.execute(
+        "INSERT INTO device_assemblies(assembly_no,seq,loan_id,kind,receiver_sn,"
+        "controller_sn,source_op_id,created_at) VALUES(NULL,?,?, 'replace', ?,?,?,?)",
+        (seq, lr["id"], rsn, csn, op_id, ts))
+    aid = acur.lastrowid
+    asm_no = f"ASM-{aid:04d}"
+    DB.execute("UPDATE device_assemblies SET assembly_no=? WHERE id=?", (asm_no, aid))
+    DB.execute("UPDATE events SET payload_json=? WHERE seq=?", (json.dumps({
+        "type": "device_replaced", "loan_id": lr["id"], "loan_no": lr["loan_no"],
+        "old_sn": old_sn, "new_sn": new_sn, "retained_sn": retained_sn,
+        "assembly_id": aid, "assembly_no": asm_no, "operator": operator,
+        "note": note, "op_id": op_id}, ensure_ascii=False), seq))
+    rcur = DB.execute(
+        "INSERT INTO device_replacements(loan_id,old_sn,new_sn,retained_sn,assembly_id,"
+        "seq,op_id,note,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+        (lr["id"], old_sn, new_sn, retained_sn, aid, seq, op_id, note, ts))
+    rid = rcur.lastrowid
+    DB.execute(
+        "UPDATE device_loan_items SET detached_seq=?, detach_reason='replace' "
+        "WHERE loan_id=? AND sn=? AND detached_seq IS NULL",
+        (seq, lr["id"], old_sn))
+    # 新件挂到本单(若它曾在本单历史中出现过则复用该行并重新挂单)
+    DB.execute(
+        "INSERT INTO device_loan_items(loan_id,sn,kind,attached_seq,detached_seq,detach_reason)"
+        " VALUES(?,?,?,?,NULL,NULL) "
+        "ON CONFLICT(loan_id,sn) DO UPDATE SET kind=excluded.kind,"
+        " attached_seq=excluded.attached_seq, detached_seq=NULL, detach_reason=NULL",
+        (lr["id"], new_sn, new_item["kind"], seq))
+    DB.execute("UPDATE device_items SET status='cabinet', loan_id=NULL WHERE sn=?",
+               (old_sn,))
+    DB.execute("UPDATE device_items SET status='loaned', loan_id=? WHERE sn=?",
+               (lr["id"], new_sn))
+    lr2 = DB.execute("SELECT * FROM device_loans WHERE id=?", (lr["id"],)).fetchone()
+    ar = DB.execute("SELECT * FROM device_assemblies WHERE id=?", (aid,)).fetchone()
+    repl = DB.execute("SELECT * FROM device_replacements WHERE id=?", (rid,)).fetchone()
+    return 201, {"seq": seq, "replacement_id": rid, "assembly_no": asm_no,
+                 "replacement": {
+                     "replacement_id": rid, "seq": seq, "at": ts,
+                     "loan_no": lr["loan_no"], "old_serial_no": old_sn,
+                     "new_serial_no": new_sn, "retained_serial_no": retained_sn,
+                     "assembly_id": aid, "assembly_no": asm_no, "note": note,
+                     "op_id": op_id, "replacement_row": dict(repl)},
+                 "loan": loan_detail(lr2), "assembly": assembly_view(ar),
+                 "message": f"换件完成: 旧件 {old_sn} 已验收回柜, 新件 {new_sn} 交出, "
+                            f"保留 {retained_sn}; 换后一对配成合装 {asm_no}"}
+
+
+def work_register_fault(body, op_id):
+    anchor_key = _pick(body, "anchor_assembly_id", "assembly_id",
+                       "anchor_assembly_no", "assembly_no", "anchor", "起点合装")
+    if anchor_key is None:
+        raise ApiError(400, "bad_anchor",
+                       "登记故障必须指定一次已发生的合装: anchor_assembly_id "
+                       "(可填 ASM-0001 编号或数字 id)")
+    anchor = get_assembly_row(anchor_key)
+    note = _opt_str(body, "note", "description", "reason", "title", "故障描述")
+    tech = _opt_str(body, "technician", "by", "operator", "tech", "技术员") or "technician"
+    ts = now()
+    fcur = DB.execute(
+        "INSERT INTO device_faults(fault_no,anchor_assembly_id,note,technician,"
+        "registered_seq,created_at,op_id) VALUES(NULL,?,?,?,NULL,?,?)",
+        (anchor["id"], note, tech, ts, op_id))
+    fid = fcur.lastrowid
+    fno = f"FLT-{fid:04d}"
+    DB.execute("UPDATE device_faults SET fault_no=? WHERE id=?", (fno, fid))
+    seq = log_event("device_fault_registered",
+                    {"fault_id": fid, "fault_no": fno,
+                     "anchor_assembly_id": anchor["id"],
+                     "anchor_assembly_no": anchor["assembly_no"],
+                     "note": note, "technician": tech, "op_id": op_id})
+    DB.execute("UPDATE device_faults SET registered_seq=? WHERE id=?", (seq, fid))
+    fr = DB.execute("SELECT * FROM device_faults WHERE id=?", (fid,)).fetchone()
+    return 201, {"seq": seq, "fault_no": fno, "fault": fault_detail(fr),
+                 "message": f"故障 {fno} 已以合装 {anchor['assembly_no']} 为起点登记, "
+                            f"并按历史合装/复位顺序完成追查"}
+
+
+def work_reset_item(body, op_id, sn_override=None):
+    sn = norm_sn(sn_override if sn_override is not None
+                 else _pick(body, "serial_no", "sn", "serial", "序列号"), "serial_no")
+    note = _opt_str(body, "note", "reason", "复位说明")
+    tech = _opt_str(body, "technician", "by", "operator", "tech", "技术员") or "technician"
+    item = get_device_item(sn)
+    if item["status"] != "cabinet":
+        lr = DB.execute("SELECT loan_no FROM device_loans WHERE id=?",
+                        (item["loan_id"],)).fetchone() if item["loan_id"] else None
+        raise ApiError(409, "reset_requires_cabinet",
+                       "配置复位只能对实际已在柜的单件登记; 该件仍挂在借单上, 请先办理归还",
+                       {"serial_no": sn, "status": item["status"],
+                        "loan_no": lr["loan_no"] if lr else None})
+    _, _, union_before = device_all_traces()
+    cleared = list(union_before.get(sn, []))
+    ts = now()
+    seq = log_event("device_reset_registered",
+                    {"sn": sn, "note": note, "technician": tech, "op_id": op_id,
+                     "affected_faults_before": cleared})
+    rcur = DB.execute(
+        "INSERT INTO device_resets(reset_no,sn,seq,op_id,note,technician,created_at)"
+        " VALUES(NULL,?,?,?,?,?,?)",
+        (sn, seq, op_id, note, tech, ts))
+    rid = rcur.lastrowid
+    rst_no = f"RST-{rid:04d}"
+    DB.execute("UPDATE device_resets SET reset_no=? WHERE id=?", (rst_no, rid))
+    _, _, union_after = device_all_traces()
+    return 201, {"seq": seq,
+                 "reset": {"reset_id": rid, "reset_no": rst_no, "sn": sn, "seq": seq,
+                           "at": ts, "note": note, "technician": tech, "op_id": op_id},
+                 "item": item_view(get_device_item(sn), union_after.get(sn, [])),
+                 "cleared_faults": cleared,
+                 "affected_faults_after": list(union_after.get(sn, [])),
+                 "message": f"已对在柜单件 {sn} 登记配置复位 {rst_no}; 仅解除该件截至本次"
+                            f"复位带入的故障(原受影响故障 {cleared}); 不影响其他件与历史合装"}
+
+
+def work_desk_set_open(open_flag, body, op_id):
+    reason = _opt_str(body, "reason", "note")
+    operator = _opt_str(body, "operator", "by", "clerk") or "counter"
+    currently_open = is_open()
+    if open_flag and currently_open:
+        return 200, {"open": True, "already_open": True, "op_id": op_id,
+                     "message": "馆态本就是开馆"}
+    if not open_flag and not currently_open:
+        return 200, {"open": False, "already_closed": True, "op_id": op_id,
+                     "message": "馆态本就是关馆"}
+    ts = now()
+    if open_flag:
+        DB.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('closed','0')")
+        seq = log_event("museum_opened",
+                        {"by": operator, "reason": reason, "scope": "all", "op_id": op_id})
+        return 200, {"open": True, "closed": False, "seq": seq, "op_id": op_id,
+                     "message": "已开馆: 恢复开单与换件"}
+    DB.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('closed','1')")
+    DB.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('closed_at',?)", (ts,))
+    seq = log_event("device_desk_closed",
+                    {"by": operator, "reason": reason, "op_id": op_id,
+                     "note": "关馆后停止开单与换件; 归还、故障登记与复位仍可办理"})
+    return 200, {"open": False, "closed": True, "closed_at": ts, "seq": seq,
+                 "op_id": op_id,
+                 "message": "已关馆: 停止开单与换件, 仍可归还和处理故障"}
+
+
+def op_museum_open(body, headers=None):
+    body = body if isinstance(body, dict) else {}
+    op_id = extract_op_id(body, headers)
+    return device_write(op_id, "POST /museum/open", body,
+                        lambda: work_desk_set_open(True, body, op_id))
+
+
+# ------------------------------------------------------------ 设备域: 读操作
+
+def op_list_items(q):
+    _, _, union = device_all_traces()
+    rows = DB.execute("SELECT * FROM device_items ORDER BY registered_seq, sn").fetchall()
+    items = [item_view(r, union.get(r["sn"], [])) for r in rows]
+    kind = q.get("kind", [None])[0] or q.get("type", [None])[0]
+    if kind:
+        kind = norm_kind(kind)
+        items = [i for i in items if i["kind"] == kind]
+    status = q.get("status", [None])[0]
+    if status:
+        smap = {"cabinet": "cabinet", "in_cabinet": "cabinet", "柜内": "cabinet",
+                "在柜": "cabinet", "available": "cabinet",
+                "loaned": "loaned", "on_loan": "loaned", "out": "loaned",
+                "borrowed": "loaned", "借出": "loaned", "挂单": "loaned"}
+        st = smap.get(str(status).strip().lower(), status)
+        items = [i for i in items if i["status"] == st]
+    if str(q.get("lendable", [None])[0] or "").lower() in ("true", "1", "yes"):
+        items = [i for i in items if i["lendable"]]
+    if str(q.get("affected", [None])[0] or "").lower() in ("true", "1", "yes"):
+        items = [i for i in items if i["affected"]]
+    qstr = q.get("q", [None])[0] or q.get("search", [None])[0]
+    if qstr:
+        items = [i for i in items if qstr.lower() in i["serial_no"].lower()]
+    return 200, {"items": items, "count": len(items)}
+
+
+def op_get_item(sn):
+    row = get_device_item(sn)
+    faults, _, union = device_all_traces()
+    view = item_view(row, union.get(sn, []))
+    history = []
+    for li in DB.execute(
+            "SELECT * FROM device_loan_items WHERE sn=? ORDER BY id", (sn,)).fetchall():
+        lr = DB.execute("SELECT loan_no, visitor_name, status FROM device_loans WHERE id=?",
+                        (li["loan_id"],)).fetchone()
+        asms = DB.execute(
+            "SELECT assembly_no, kind, seq FROM device_assemblies "
+            "WHERE loan_id=? AND (receiver_sn=? OR controller_sn=?) ORDER BY seq",
+            (li["loan_id"], sn, sn)).fetchall()
+        history.append({"loan_no": lr["loan_no"] if lr else None,
+                        "visitor_name": lr["visitor_name"] if lr else None,
+                        "loan_status": lr["status"] if lr else None,
+                        "attached_seq": li["attached_seq"],
+                        "detached_seq": li["detached_seq"],
+                        "detach_reason": li["detach_reason"],
+                        "assemblies": [{"assembly_no": a["assembly_no"], "kind": a["kind"],
+                                        "seq": a["seq"]} for a in asms]})
+    resets = [{"reset_no": r["reset_no"], "seq": r["seq"], "at": r["created_at"],
+               "technician": r["technician"], "note": r["note"]}
+              for r in DB.execute("SELECT * FROM device_resets WHERE sn=? ORDER BY seq",
+                                  (sn,)).fetchall()]
+    view["custody_history"] = history
+    view["reset_history"] = resets
+    view["faults_detail"] = [fault_summary(f) for f in faults
+                             if (f["fault_no"] or f"FLT-{f['id']:04d}") in view["affected_faults"]]
+    return 200, {"item": view}
+
+
+def op_list_loans(q):
+    _, _, union = device_all_traces()
+    rows = DB.execute("SELECT * FROM device_loans ORDER BY id").fetchall()
+    loans = [loan_summary(r, union) for r in rows]
+    status = q.get("status", [None])[0]
+    if status:
+        smap = {"active": "active", "open": "active", "未结清": "active", "借出中": "active",
+                "settled": "settled", "closed": "settled", "completed": "settled",
+                "已结清": "settled", "已归还": "settled"}
+        st = smap.get(str(status).strip().lower(), status)
+        loans = [l for l in loans if l["status"] == st]
+    visitor = q.get("visitor", [None])[0] or q.get("visitor_name", [None])[0]
+    if visitor:
+        loans = [l for l in loans if visitor in (l["visitor_name"] or "")]
+    sn = q.get("sn", [None])[0] or q.get("serial_no", [None])[0]
+    if sn:
+        ids = {r["loan_id"] for r in DB.execute(
+            "SELECT DISTINCT loan_id FROM device_loan_items WHERE sn=?", (sn,)).fetchall()}
+        loans = [l for l in loans if l["loan_id"] in ids]
+    return 200, {"loans": loans, "count": len(loans)}
+
+
+def op_list_assemblies(q):
+    faults, traces, _ = device_all_traces()
+    asm_map = assembly_fault_map(faults, traces)
+    rows = DB.execute("SELECT * FROM device_assemblies ORDER BY seq, id").fetchall()
+    out = [assembly_view(a, asm_map.get(a["id"], [])) for a in rows]
+    kind = q.get("kind", [None])[0]
+    if kind:
+        out = [a for a in out if a["kind"] == (kind if kind in ("loan", "replace") else
+               ("loan" if kind in ("open", "开单") else "replace" if kind in ("replace", "换件") else kind))]
+    loan_no = q.get("loan_no", [None])[0]
+    if loan_no:
+        lr = get_loan_row(loan_no)
+        out = [a for a in out if a["loan_id"] == lr["id"]]
+    fault_no = q.get("fault", [None])[0] or q.get("fault_no", [None])[0]
+    if fault_no:
+        fr = get_fault_row(fault_no)
+        ids = set(traces[fr["id"]]["affected_assembly_ids"])
+        out = [a for a in out if a["assembly_id"] in ids]
+    return 200, {"assemblies": out, "count": len(out)}
+
+
+def op_list_faults():
+    faults, traces, _ = device_all_traces()
+    return 200, {"faults": [fault_summary(f, traces) for f in faults],
+                 "count": len(faults)}
+
+
+def op_get_fault(key):
+    fr = get_fault_row(key)
+    faults, traces, union = device_all_traces()
+    asm_map = assembly_fault_map(faults, traces)
+    return 200, {"fault": fault_detail(fr, faults, traces, union, asm_map)}
+
+
+def op_list_resets():
+    rows = DB.execute("SELECT * FROM device_resets ORDER BY seq, id").fetchall()
+    return 200, {"resets": [{
+        "reset_id": r["id"], "reset_no": r["reset_no"], "sn": r["sn"], "seq": r["seq"],
+        "at": r["created_at"], "technician": r["technician"], "note": r["note"],
+        "op_id": r["op_id"], "item": item_view(get_device_item(r["sn"]))} for r in rows],
+        "count": len(rows)}
+
+
+def op_get_op_record(op_id):
+    r = DB.execute("SELECT * FROM device_op_records WHERE op_id=?", (op_id,)).fetchone()
+    if r is None:
+        raise ApiError(404, "op_record_not_found", f"办理号 {op_id!r} 无办理台账")
+    return 200, {"op_id": r["op_id"], "endpoint": r["endpoint"],
+                 "content_hash": r["content_hash"], "status": r["status"],
+                 "request": json.loads(r["request_json"]),
+                 "response": json.loads(r["response_json"]), "created_at": r["created_at"]}
+
+
+# ------------------------------------------------------------ 设备域: 路由
+
+def route_devices(method, p, q, body, headers=None):
+    # 兼容可选的版本前缀: /api/devices/loans、/api/v1/loans、/devices/... 等
+    pp = re.sub(r"^/api(?:/v\d+)?(?=/|$)", "", p) or "/"
+    m = DEVICE_PREFIX_RE.match(pp)
+    if m:
+        canon = pp[m.end():] or "/"
+        is_device = True
+    else:
+        first = pp.strip("/").split("/", 1)[0]
+        is_device = first in DEVICE_TOP_ROOTS
+        canon = pp
+    if not is_device:
+        return None
+    q = q or {}
+    body = body if isinstance(body, dict) else {}
+    op_id = extract_op_id(body, headers)
+    endpoint = f"{method} {p}"
+
+    # GET /devices(前缀根) -> 柜台总览/馆态
+    if canon == "/" and method == "GET":
+        return 200, device_desk_view()
+
+    # 馆态 / 总览
+    if canon == "/desk":
+        if method == "GET":
+            return 200, device_desk_view()
+        if method == "POST":
+            return device_write(op_id, endpoint, body,
+                                lambda: work_desk_set_open(False, body, op_id))
+    if canon in ("/desk/open", "/open") and method == "POST":
+        return device_write(op_id, endpoint, body,
+                            lambda: work_desk_set_open(True, body, op_id))
+    if canon in ("/desk/close", "/close") and method == "POST":
+        return device_write(op_id, endpoint, body,
+                            lambda: work_desk_set_open(False, body, op_id))
+    if canon == "/overview" and method == "GET":
+        dv = device_desk_view()
+        _, _, union = device_all_traces()
+        dv["lendable_items"] = [i["sn"] for i in
+                                DB.execute("SELECT sn,status FROM device_items ORDER BY registered_seq")
+                                if i["status"] == "cabinet" and i["sn"] not in union]
+        dv["affected_items"] = [item_view(get_device_item(sn), fnos)
+                                for sn, fnos in sorted(union.items())]
+        dv["active_loans"] = [loan_summary(r, union) for r in DB.execute(
+            "SELECT * FROM device_loans WHERE status='active' ORDER BY id")]
+        return 200, dv
+
+    # 配件目录
+    if canon == "/items":
+        if method == "GET":
+            return op_list_items(q)
+        if method == "POST":
+            return device_write(op_id, endpoint, body,
+                                lambda: work_register_item(body, op_id))
+    m = re.fullmatch(r"/items/([^/]+)", canon)
+    if m and method == "GET":
+        return op_get_item(unquote(m.group(1)))
+    m = re.fullmatch(r"/items/([^/]+)/reset", canon)
+    if m and method == "POST":
+        sn = unquote(m.group(1))
+        return device_write(op_id, endpoint, body,
+                            lambda: work_reset_item(body, op_id, sn_override=sn))
+
+    # 借单
+    if canon == "/loans":
+        if method == "GET":
+            return op_list_loans(q)
+        if method == "POST":
+            return device_write(op_id, endpoint, body,
+                                lambda: work_open_loan(body, op_id))
+    m = re.fullmatch(r"/loans/([^/]+)", canon)
+    if m and method == "GET":
+        return 200, {"loan": loan_detail(get_loan_row(unquote(m.group(1))))}
+    m = re.fullmatch(r"/loans/([^/]+)/(?:returns?|give-back|return-items)", canon)
+    if m and method == "POST":
+        key = unquote(m.group(1))
+        return device_write(op_id, endpoint, body,
+                            lambda: work_return_loan(key, body, op_id))
+    m = re.fullmatch(r"/loans/([^/]+)/(?:replace|swap|exchange)", canon)
+    if m and method == "POST":
+        key = unquote(m.group(1))
+        return device_write(op_id, endpoint, body,
+                            lambda: work_replace_loan(key, body, op_id))
+
+    # 合装
+    if canon == "/assemblies" and method == "GET":
+        return op_list_assemblies(q)
+    m = re.fullmatch(r"/assemblies/([^/]+)", canon)
+    if m and method == "GET":
+        a = get_assembly_row(unquote(m.group(1)))
+        faults, traces, _ = device_all_traces()
+        amap = assembly_fault_map(faults, traces)
+        return 200, {"assembly": assembly_view(a, amap.get(a["id"], []))}
+
+    # 故障
+    if canon == "/faults":
+        if method == "GET":
+            return op_list_faults()
+        if method == "POST":
+            return device_write(op_id, endpoint, body,
+                                lambda: work_register_fault(body, op_id))
+    m = re.fullmatch(r"/faults/([^/]+)", canon)
+    if m and method == "GET":
+        return op_get_fault(unquote(m.group(1)))
+
+    # 复位流水
+    if canon == "/resets":
+        if method == "GET":
+            return op_list_resets()
+        if method == "POST":
+            return device_write(op_id, endpoint, body,
+                                lambda: work_reset_item(body, op_id))
+
+    # 办理号台账查询
+    m = re.fullmatch(r"/(?:device-ops|ops)/([^/]+)", canon)
+    if m and method == "GET":
+        return op_get_op_record(unquote(m.group(1)))
+
+    raise ApiError(404, "device_route_not_found",
+                   f"设备域没有 {method} {p} 这个接口; 见 GET / 端点列表或 README")
+
+
 # ---------------------------------------------------------------- 路由
 
-def route(method, url, body):
+def route(method, url, body, headers=None):
     p = url.path.rstrip("/") or "/"
     q = parse_qs(url.query)
 
@@ -1821,7 +3043,22 @@ def route(method, url, body):
             "GET /payments/batches", "GET /payments/batches/{batch_no}",
             "POST /payments/lines/{line_id}/result (单行到账/拒付回报)",
             "POST /payments/batches/{batch_no}/results (批量分次乱序回报)",
-            "GET /payments/volunteers/{name}/ledger", "GET /payments/ledger"]}
+            "GET /payments/volunteers/{name}/ledger", "GET /payments/ledger",
+            # 无障碍导览设备借还与故障追查(同套服务; 前缀别名 /devices /guide-devices)
+            "GET  /devices/desk, GET /devices/overview (柜台总览/馆态)",
+            "POST /devices/close | POST /devices/open (关馆停开单换件; 复用 /museum 馆态)",
+            "POST /devices/items {op_id,serial_no,kind:receiver|controller} (登记, 初始在柜)",
+            "GET  /devices/items?kind=&status=&lendable=&affected= (保管状态/是否可借)",
+            "GET  /devices/items/{sn} (保管状态/可借/故障/借还与复位履历)",
+            "POST /devices/items/{sn}/reset {op_id,note?} (在柜单件配置复位)",
+            "POST /devices/loans {op_id,visitor_name,visitor_contact?,receiver_sn,controller_sn}",
+            "GET  /devices/loans?status=&visitor=&sn= ; GET /devices/loans/{loan_no}",
+            "POST /devices/loans/{loan_no}/returns {op_id,serial_numbers:[...]} (分次归还)",
+            "POST /devices/loans/{loan_no}/replace {op_id,old_serial_no,new_serial_no} (同笔换件)",
+            "GET  /devices/assemblies?loan_no=&kind=&fault= ; GET /devices/assemblies/{asm_no}",
+            "POST /devices/faults {op_id,anchor_assembly_id:ASM-xxxx} (以已发生合装登记故障)",
+            "GET  /devices/faults ; GET /devices/faults/{fault_no} (受影响合装/借单/访客/现仍受影响 SN)",
+            "GET  /devices/resets ; GET /devices/ops/{op_id} (办理号原结果查账)"]}
     if method == "GET" and p == "/health":
         return 200, {"ok": True}
     if method == "GET" and p == "/museum":
@@ -1830,6 +3067,8 @@ def route(method, url, body):
                      "closed_at": closed_at["v"] if closed_at else None}
     if method == "POST" and p == "/museum/close":
         return op_close()
+    if method == "POST" and p == "/museum/open":
+        return op_museum_open(body, headers)
     if method == "POST" and p == "/catalog":
         return op_seed_catalog(body)
     if method == "GET" and p == "/catalog":
@@ -1944,6 +3183,11 @@ def route(method, url, body):
     if m and method == "POST":
         return op_rotate(m.group(1), body)
 
+    # 无障碍导览设备借还与故障追查(自带 /devices 等前缀与顶层资源别名)
+    dv = route_devices(method, p, q, body, headers)
+    if dv is not None:
+        return dv
+
     raise ApiError(404, "not_found", f"{method} {p} 不存在")
 
 
@@ -1981,7 +3225,7 @@ class Handler(BaseHTTPRequestHandler):
             url = urlparse(self.path)
             body = self._body() if method == "POST" else None
             with LOCK:
-                status, obj = route(method, url, body)
+                status, obj = route(method, url, body, self.headers)
             self._send(status, obj)
         except ApiError as e:
             self._send(e.status, {"error": {"code": e.code, "message": e.message,
