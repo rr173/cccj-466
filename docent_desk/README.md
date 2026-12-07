@@ -16,6 +16,10 @@ python3 demo.py            # 自动拉起独立 server 实例跑场景, 无需�
 # 团体预约端到端示例(多站提交/待安排/排班/到站确认/幂等/闸门回滚/
 #   转授-收回-轮换-新签驱动重排/取消晋升/并发/关馆)
 python3 demo_groups.py     # 同样自动拉起独立 server 实例跑完整场景
+
+# 闭馆后核定更正与付款对账端到端示例(默认计酬/整笔替换/核定为零/出单/
+#   乱序回报/在途拒付/付款后更正/超额待抵扣/并发/重启续办)
+python3 demo_payments.py   # 自动拉起独立 server 实例跑完整场景
 ```
 
 所有状态在 SQLite 中；停服后用同一个 `--db` 重启即可接着办理
@@ -200,3 +204,84 @@ python3 demo_groups.py     # 同样自动拉起独立 server 实例跑完整场�
 - **关馆与历史**：剩余行程终止，预约历史与回执永久可查，幂等重试在关馆/收权/
   取消后仍成立。
 - **示例**：`python3 demo_groups.py` 一键拉起服务并执行 12 节带断言的完整场景。
+
+## 闭馆后的核定与付款对账（同一运营日，`demo_payments.py`）
+
+闭馆后业务写操作仍为 423，但**核定与对账接口不受关馆限制**（本来就是闭馆后办理）。
+所有状态落 SQLite，与原有写路径共用进程内全局锁与 `BEGIN IMMEDIATE`，
+并发出单/回报/更正等价于某个串行顺序；重启后用同一 `--db` 接着按原批次号、行号办理。
+
+### 数据模型（随 `SCHEMA` 自动建表）
+
+- **adjudications**：每张回执至多一行，记录当前生效的核定（整笔替换后的
+  `entries=[{volunteer, intervals:[{start_min,end_min,slot,minutes}]}]`、原因、
+  操作人、版本号）；`status` 为 `corrected` 或 `zero`。
+- **adjudication_versions**：同一回执可多次更正，逐版留痕，版本号递增。
+- **payment_batches**：财务自定 `batch_no`（唯一）+ 申请名单（去重保序）。
+- **payment_lines**：批内固定 `line_no`（从 1 起，重启不变），冻结出单时的
+  收款人、`instructed_minutes`、当时已到账基线 `arrived_baseline_minutes`、
+  `result(in_flight|arrived|rejected)` 与**核定依据快照** `basis_json`
+  （当时所用的回执、人员、时段与核定版本）。
+- **payment_reports**：到账/拒付回报留痕，`(line_id, result)` 唯一保证重复同结果只生效一次。
+
+### 计酬与核定规则
+
+- **默认计酬**：未核定时，回执（临时动作 `/actions` 与已办站 `checkin` 同一套
+  `receipts`）按**原志愿者**计入各动作条目 `slot` 中**可解析时段的分钟并集**；
+  无法解析（非 `HH:MM-HH:MM`）的条目列在 `unparseable_items` 中且**不计分钟**。
+- **整笔替换**：`POST /receipts/{id}/adjudication` 由馆务注明 `by` 与 `reason`，
+  用 `entries` 整笔替换计酬人员及各人的实际值勤时段；传 `zero:true` 即核定为零。
+  区间一律左闭右开，支持 `"HH:MM-HH:MM"` 或 `{start_min,end_min}` 两种写法。
+- **两条硬校验**（违反分别返回 409 `minutes_outside_receipt` /
+  `minute_double_assigned`，事务回滚不留痕）：
+  1. 核定的每一分钟都必须落在该回执**原有的可计时段**内；
+  2. 同一张回执的同一分钟只能归给一个人。
+- **跨回执并集**：一个人的当前核准 = 各回执当前核定分钟的**并集**，
+  被多张回执覆盖的同一分钟只计一次。
+- **只影响计酬**：更正不修改原动作回执、授权 `spent_count` 扣次与预约历史
+  （demo 第 4 节有对照断言）。
+
+### 出单、回报与对账规则
+
+- **出单** `POST /payments/batches`：`{batch_no, volunteers}`。每人的
+  `指令分钟 = 当前核准 − 已到账`，必须为正；该人有在途指令（`in_flight` 行）
+  时不能再出单；名单中任一人不满足则**整批拒绝**（`409 batch_rejected`，
+  details 逐人给出 `in_flight` / `non_positive_instruction`，不产生任何行）。
+- **幂等与冲突**：相同 `batch_no` + 相同名单重送返回 `200 idempotent:true`
+  取回原单（行号/行 id 不变）；同批次号但名单不同返回
+  `409 batch_no_conflict`。
+- **固定编号与快照**：成功后每行有批内固定 `line_no`；`GET /payments/batches/{no}`
+  可查出单时收款人、指令分钟、已到账基线与核定依据（回执/人员/时段/核定版本）。
+- **回报**：到账/拒付按**指令行**回报，同一批可分次、乱序：
+  - `POST /payments/batches/{no}/results`，体 `{by, reports:[{line_no|line_id, result, note?}]}`；
+  - 或单行 `POST /payments/lines/{line_id}/result`。
+  - 重复报相同结果只生效一次（响应中归入 `idempotent`），已定结果改报其他结果
+    返回 `409 result_locked`。
+- **更正与在途/到账的关系**：更正可以发生在付款在途或到账之后。到账始终按
+  **原指令的收款人与分钟数**确认（行数据冻结，不随后续更正变化）；拒付则解除
+  在途占用，下次出单按最新核定重算。
+- **待抵扣**：已到账超过当前核准的部分留在**原收款人名下**（台账
+  `pending_offset_minutes`），后续该人有应得时先抵扣（净额出单），
+  不会抵掉其他人的应得。
+- **按人台账**：`GET /payments/volunteers/{name}/ledger`（或全量
+  `GET /payments/ledger`）给出 `approved_minutes`（当前核准）、
+  `in_flight_minutes`（在途）、`arrived_minutes`（已到账）、
+  `now_payable_minutes`（现在可出单 = 无在途时的 `max(0, 核准−已到账)`）、
+  `pending_offset_minutes`（待抵扣）与 `can_issue`。
+
+### 新增 API 一览
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/receipts/{id}/adjudication` | 馆务核定/更正（别名 `.../settlement(s)`）：`{by, reason?, entries?}` 或 `{by, reason, zero:true}` |
+| GET | `/receipts/{id}/adjudication` | 该回执默认计酬、当前核定、版本历史、不可解析条目 |
+| GET | `/adjudications?status=adjudicated` | 全部（或仅已更正）回执的核定视图 |
+| POST | `/payments/batches` | 财务出单 `{batch_no, volunteers:[...]}`；重送幂等、名单冲突 409 |
+| GET | `/payments/batches`、`/payments/batches/{batch_no}` | 批次列表 / 批次详情（固定行号、结果、核定依据快照） |
+| POST | `/payments/batches/{batch_no}/results` | 按行号/行 id 批量分次乱序回报 `arrived`/`rejected` |
+| POST | `/payments/lines/{line_id}/result` | 单行到账/拒付回报 |
+| GET | `/payments/ledger`、`/payments/volunteers/{name}/ledger` | 全员/单人分钟台账 |
+
+事件日志新增 `receipt_adjudicated`、`payment_batch_created`、`payment_line_result`
+三类事件，仍带全局 `seq`，可经 `GET /events?since=` 复核串行化顺序。
+`python3 demo_payments.py` 一键执行 10 节带断言的完整场景（含重启后续办与并发出单）。

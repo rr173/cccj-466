@@ -14,6 +14,9 @@
   * 动作确认必须指定一份完整覆盖全部 (分区, 动作, 时段) 的来源授权, 禁止拼接。
   * 并发: 所有写操作在 BEGIN IMMEDIATE 事务中串行化, 事件表给出全局一致序号。
   * 关馆后写操作一律 423, 已办结回执与能力查询仍可用。
+  * 闭馆后核定与付款对账(不受关馆限制): 馆务按回执整笔替换计酬人员/值勤时段
+    (可核定为零), 财务按批次出单、按行回报到账/拒付; 更正只影响计酬,
+    超额到账留本人待抵扣, 全部状态持久化、重启按原批次行号续办。
 """
 import argparse
 import datetime
@@ -101,6 +104,44 @@ CREATE TABLE IF NOT EXISTS reservation_stations (   -- 一次预约按时间排�
   UNIQUE(reservation_id, ord));
 CREATE INDEX IF NOT EXISTS idx_stations_res ON reservation_stations(reservation_id);
 CREATE INDEX IF NOT EXISTS idx_stations_status ON reservation_stations(status);
+-- 闭馆后核定与付款对账(只处理当前一个运营日; 更正只改计酬, 不动原回执/扣次/预约)
+CREATE TABLE IF NOT EXISTS adjudications (            -- 每张回执至多一行: 当前生效的核定(整笔替换)
+  receipt_id INTEGER PRIMARY KEY REFERENCES receipts(id),
+  status TEXT NOT NULL,                               -- corrected(整笔替换) | zero(核定为零)
+  entries_json TEXT NOT NULL,                         -- [{volunteer, intervals:[{start_min,end_min,slot}]}]
+  reason TEXT, reason_by TEXT,
+  version INTEGER NOT NULL,                           -- 同一回执可再次更正, 版本递增
+  updated_seq INTEGER, updated_at TEXT);
+CREATE TABLE IF NOT EXISTS adjudication_versions (   -- 历次核定留痕(当前行在 adjudications)
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  receipt_id INTEGER NOT NULL REFERENCES receipts(id),
+  version INTEGER NOT NULL, status TEXT NOT NULL, reason TEXT,
+  entries_json TEXT NOT NULL, by TEXT,
+  seq INTEGER NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS payment_batches (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  batch_no TEXT UNIQUE NOT NULL,                      -- 财务自定批次号
+  roster_json TEXT NOT NULL,                          -- 申请名单(去重保序), 重送比对用
+  created_seq INTEGER NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS payment_lines (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  batch_id INTEGER NOT NULL REFERENCES payment_batches(id),
+  line_no INTEGER NOT NULL,                           -- 批内固定编号, 重启不变
+  volunteer TEXT NOT NULL,                            -- 收款人(出单后冻结)
+  instructed_minutes INTEGER NOT NULL,                -- 指令分钟(出单时 核准−已到账, 为正)
+  arrived_baseline_minutes INTEGER NOT NULL,          -- 出单时该人已到账分钟
+  basis_json TEXT NOT NULL,                           -- 核定依据快照(回执/人员/时段)
+  result TEXT NOT NULL DEFAULT 'in_flight',           -- in_flight | arrived | rejected
+  result_seq INTEGER, result_at TEXT,
+  created_seq INTEGER NOT NULL, created_at TEXT NOT NULL,
+  UNIQUE(batch_id, line_no));
+CREATE INDEX IF NOT EXISTS idx_lines_volunteer ON payment_lines(volunteer);
+CREATE TABLE IF NOT EXISTS payment_reports (          -- 到账/拒付回报幂等留痕
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  line_id INTEGER NOT NULL REFERENCES payment_lines(id),
+  result TEXT NOT NULL,
+  seq INTEGER NOT NULL, created_at TEXT NOT NULL,
+  UNIQUE(line_id, result));
 """
 
 # ---------------------------------------------------------------- 基础工具
@@ -1237,6 +1278,523 @@ def op_schedule():
                          "到站确认以实际指定为准, 之后自动重排"}
 
 
+# ---------------------------------------------------------------- 闭馆后核定与付款对账
+#
+# 规则要点(只处理当前一个运营日):
+#   * 回执(临时动作与已办站同一套)默认按"原志愿者 + 各条目可解析 slot 的分钟并集"计酬,
+#     无法解析的条目不计分钟。
+#   * 馆务按回执号整笔替换计酬人员与各人的实际值勤时段(可核定为零); 仅影响计酬,
+#     原动作回执、授权扣次与预约历史原样保留。左闭右开分钟区间; 核定的每一分钟都须
+#     落在回执原有可计时段内, 同一回执的同一分钟只能归一人。
+#   * 一个人被多张回执覆盖的同一分钟只计一次(核准 = 各回执核定分钟的并集)。
+#   * 财务按自定批次号 + 志愿者名单出单: 指令分钟 = 当前核准 − 已到账, 必须为正;
+#     该人有在途指令则整批拒绝; 同批次号同名单重送取回原单, 名单变化冲突。
+#   * 到账/拒付按行回报, 同批可分次乱序; 同行重复同结果只生效一次, 已定结果不可改报。
+#   * 更正可发生在在途/到账之后: 到账仍按原指令的收款人/分钟确认; 拒付解除在途占用,
+#     下次出单按最新核定重算。已到账超出当前核准的部分留在原收款人名下待后续抵扣,
+#     不抵其他人的应得。
+#   * 所有写路径与原有操作共用全局锁 + BEGIN IMMEDIATE, 状态全部落 SQLite, 重启续办。
+
+PAY_RESULTS = ("arrived", "rejected")
+
+
+def merge_intervals(ivs):
+    """合并左闭右开分钟区间, 返回不重叠且有序的 [(start,end), ...]。"""
+    out = []
+    for s, e in sorted(ivs):
+        if out and s <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], e))
+        else:
+            out.append((s, e))
+    return out
+
+
+def interval_view(s, e):
+    return {"start_min": s, "end_min": e, "minutes": e - s,
+            "slot": f"{fmt_hhmm(s)}-{fmt_hhmm(e)}"}
+
+
+def receipt_row(rid):
+    r = DB.execute("SELECT * FROM receipts WHERE id=?", (rid,)).fetchone()
+    if not r:
+        raise ApiError(404, "receipt_not_found", f"回执 {rid} 不存在")
+    return r
+
+
+def receipt_parsable_union(rid):
+    """回执各条目中可解析 slot 的分钟并集, 以及无法解析(不计分钟)的条目。"""
+    r = receipt_row(rid)
+    ivs, unparsable = [], []
+    for it in json.loads(r["items_json"]):
+        iv = try_parse_slot(it.get("slot"))
+        if iv is None:
+            unparsable.append(it)
+        else:
+            ivs.append(iv)
+    return merge_intervals(ivs), unparsable
+
+
+def entries_from_intervals(volunteer, ivs):
+    return [{"volunteer": volunteer,
+             "intervals": [interval_view(s, e) for s, e in merge_intervals(ivs)]}]
+
+
+def effective_entries(rid):
+    """该回执当前生效的计酬条目。
+    返回 (entries, unparsable_items): 未核定时取默认(原志愿者+可解析并集)。"""
+    _, unparsable = receipt_parsable_union(rid)
+    row = DB.execute("SELECT * FROM adjudications WHERE receipt_id=?", (rid,)).fetchone()
+    if row:
+        return json.loads(row["entries_json"]), unparsable
+    ivs, unparsable = receipt_parsable_union(rid)
+    return entries_from_intervals(receipt_row(rid)["volunteer"], ivs), unparsable
+
+
+def entries_minute_sets(entries):
+    """entries -> {volunteer: set(minutes)}, 同时把各人区间合并。"""
+    out = {}
+    for e in entries:
+        mins = out.setdefault(e["volunteer"], set())
+        for iv in e["intervals"]:
+            mins.update(range(iv["start_min"], iv["end_min"]))
+    return out
+
+
+def adjudication_view(rid):
+    r = receipt_row(rid)
+    ivs, unparsable = receipt_parsable_union(rid)
+    default_entries = entries_from_intervals(r["volunteer"], ivs)
+    row = DB.execute("SELECT * FROM adjudications WHERE receipt_id=?", (rid,)).fetchone()
+    versions = [{"version": x["version"], "status": x["status"], "reason": x["reason"],
+                 "entries": json.loads(x["entries_json"]), "by": x["by"],
+                 "seq": x["seq"], "created_at": x["created_at"]}
+                for x in DB.execute(
+                    "SELECT * FROM adjudication_versions WHERE receipt_id=? ORDER BY version",
+                    (rid,)).fetchall()]
+    if row:
+        entries = json.loads(row["entries_json"])
+        current = {"mode": "adjudicated", "status": row["status"],
+                   "version": row["version"], "reason": row["reason"],
+                   "by": row["reason_by"], "seq": row["updated_seq"],
+                   "at": row["updated_at"]}
+    else:
+        entries = default_entries
+        current = {"mode": "default",
+                   "note": "未经馆务核定, 按原志愿者与可解析时段并集默认计酬"}
+    return {
+        "receipt_id": rid,
+        "original_volunteer": r["volunteer"],
+        "original_payable_intervals": [interval_view(s, e) for s, e in ivs],
+        "unparseable_items": unparsable,
+        "unparseable_note": "格式无法解析的条目不计分钟" if unparsable else None,
+        "default_entries": default_entries,
+        "current": current,
+        "entries": entries,
+        "payable_minutes": sum(len(m) for m in entries_minute_sets(entries).values()),
+        "version_history": versions,
+    }
+
+
+def parse_correction_entries(raw):
+    """解析馆务更正里的人员时段: [{volunteer, intervals:["HH:MM-HH:MM" 或 {start_min,end_min}]}]。"""
+    if not isinstance(raw, list):
+        raise ApiError(400, "bad_entries", "entries 必须是数组(空数组表示核定为零)")
+    out = []
+    for idx, e in enumerate(raw):
+        if not isinstance(e, dict):
+            raise ApiError(400, "bad_entry", f"entries[{idx}] 必须是对象")
+        volunteer = e.get("volunteer")
+        if not isinstance(volunteer, str) or not volunteer.strip():
+            raise ApiError(400, "bad_entry", f"entries[{idx}].volunteer 必须是非空字符串")
+        raw_ivs = e.get("intervals")
+        if not isinstance(raw_ivs, list) or not raw_ivs:
+            raise ApiError(400, "bad_intervals",
+                           f"entries[{idx}].intervals 必须是非空数组; 核定为零请传空 entries 或 zero=true")
+        ivs = []
+        for j, iv in enumerate(raw_ivs):
+            if isinstance(iv, str):
+                s, e2 = parse_slot(iv)
+            elif isinstance(iv, dict) and isinstance(iv.get("start_min"), int) \
+                    and isinstance(iv.get("end_min"), int):
+                s, e2 = iv["start_min"], iv["end_min"]
+                if not (0 <= s < e2 <= 24 * 60):
+                    raise ApiError(400, "bad_interval",
+                                   f"entries[{idx}].intervals[{j}] 分钟区间非法(需 0<=start<end<=1440)")
+            else:
+                raise ApiError(400, "bad_interval",
+                               f"entries[{idx}].intervals[{j}] 需为 HH:MM-HH:MM 字符串或"
+                               " {start_min,end_min} 对象")
+            ivs.append((s, e2))
+        out.append({"volunteer": volunteer.strip(),
+                    "intervals": [interval_view(s, e2) for s, e2 in merge_intervals(ivs)]})
+    return out
+
+
+def op_adjudicate(rid, body):
+    """馆务按回执号整笔替换计酬人员与各人实际值勤时段(可核定为零), 注明原因。"""
+    body = body or {}
+    by = req_str(body, "by")
+    reason = body.get("reason")
+    reason = reason.strip() if isinstance(reason, str) and reason.strip() else None
+    zero = bool(body.get("zero", False))
+    r = receipt_row(rid)
+    orig_ivs, _ = receipt_parsable_union(rid)
+    orig_minutes = set()
+    for s, e in orig_ivs:
+        orig_minutes.update(range(s, e))
+    if zero:
+        if "entries" in body and body["entries"]:
+            raise ApiError(400, "bad_entries", "zero=true 表示核定为零, 不能同时给出非空 entries")
+        entries = []
+    else:
+        entries = parse_correction_entries(body.get("entries", []))
+    # 规则校验: 每分钟落在回执原有可计时段内; 同一回执同一分钟只能归一人
+    assigned, bad_outside, conflicts = {}, [], set()
+    for e in entries:
+        for iv in e["intervals"]:
+            for m in range(iv["start_min"], iv["end_min"]):
+                if m not in orig_minutes:
+                    bad_outside.append(m)
+                if m in assigned and assigned[m] != e["volunteer"]:
+                    conflicts.add(m)
+                assigned[m] = e["volunteer"]
+    if bad_outside:
+        ms = sorted(set(bad_outside))
+        raise ApiError(409, "minutes_outside_receipt",
+                       "核定的每一分钟都必须落在该回执原有的可计时段内",
+                       {"outside_minutes": [{"minute": m, "slot": f"{fmt_hhmm(m)}-{fmt_hhmm(m + 1)}"}
+                                            for m in ms[:20]],
+                        "original_intervals": [interval_view(s, e) for s, e in orig_ivs]})
+    if conflicts:
+        ms = sorted(conflicts)
+        raise ApiError(409, "minute_double_assigned",
+                       "同一张回执的同一分钟只能归给一个人",
+                       {"conflict_minutes": [{"minute": m, "slot": f"{fmt_hhmm(m)}-{fmt_hhmm(m + 1)}",
+                                              "volunteers": sorted(
+                                                  {e["volunteer"] for e in entries
+                                                   for iv in e["intervals"]
+                                                   if iv["start_min"] <= m < iv["end_min"]})}
+                                             for m in ms[:20]]})
+    total = sum(len(m) for m in entries_minute_sets(entries).values())
+    status = "zero" if total == 0 else "corrected"
+    with tx():
+        prev = DB.execute("SELECT version FROM adjudications WHERE receipt_id=?", (rid,)).fetchone()
+        version = (prev["version"] + 1) if prev else 1
+        seq = log_event("receipt_adjudicated", {
+            "receipt_id": rid, "version": version, "status": status, "by": by,
+            "reason": reason, "original_volunteer": r["volunteer"],
+            "entries": entries, "payable_minutes": total,
+            "note": "仅更正计酬; 原动作回执、授权扣次与预约历史保持原样"})
+        ts = now()
+        payload = json.dumps(entries, ensure_ascii=False)
+        DB.execute(
+            "INSERT INTO adjudications(receipt_id,status,entries_json,reason,reason_by,"
+            "version,updated_seq,updated_at) VALUES(?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(receipt_id) DO UPDATE SET status=excluded.status,"
+            " entries_json=excluded.entries_json, reason=excluded.reason,"
+            " reason_by=excluded.reason_by, version=excluded.version,"
+            " updated_seq=excluded.updated_seq, updated_at=excluded.updated_at",
+            (rid, status, payload, reason, by, version, seq, ts))
+        DB.execute(
+            "INSERT INTO adjudication_versions(receipt_id,version,status,reason,"
+            "entries_json,by,seq,created_at) VALUES(?,?,?,?,?,?,?,?)",
+            (rid, version, status, reason, payload, by, seq, ts))
+    return 200, {"receipt_id": rid, "version": version, "seq": seq,
+                 "adjudication": adjudication_view(rid)}
+
+
+def approved_minutes_by_volunteer():
+    """当前核准: 全部回执当前生效核定条目的分钟并集(同人多张回执的同一分钟只计一次)。"""
+    out = {}
+    for r in DB.execute("SELECT id FROM receipts ORDER BY id"):
+        entries, _ = effective_entries(r["id"])
+        for v, mins in entries_minute_sets(entries).items():
+            out.setdefault(v, set()).update(mins)
+    return out
+
+
+def payment_totals():
+    """按人汇总在途与已到账(到账按原指令的收款人与分钟确认, 不随后续更正改变)。"""
+    inflight, arrived = {}, {}
+    for ln in DB.execute("SELECT * FROM payment_lines ORDER BY id"):
+        if ln["result"] == "in_flight":
+            inflight[ln["volunteer"]] = inflight.get(ln["volunteer"], 0) + ln["instructed_minutes"]
+        elif ln["result"] == "arrived":
+            arrived[ln["volunteer"]] = arrived.get(ln["volunteer"], 0) + ln["instructed_minutes"]
+    return inflight, arrived
+
+
+def volunteer_ledger_row(v, approved, inflight, arrived):
+    ap = len(approved.get(v, ()))
+    inf, arr = inflight.get(v, 0), arrived.get(v, 0)
+    # 已到账超过当前核准的部分留在原收款人名下待后续应得抵扣
+    pending_offset = max(0, arr - ap)
+    available = max(0, ap - arr)
+    return {
+        "volunteer": v,
+        "approved_minutes": ap,
+        "in_flight_minutes": inf,
+        "arrived_minutes": arr,
+        "now_payable_minutes": available,
+        "pending_offset_minutes": pending_offset,
+        "has_in_flight": inf > 0,
+        "can_issue": inf == 0 and available > 0,
+        "note": ("已到账超出当前核准, 超额部分待后续应得抵扣" if pending_offset else None),
+    }
+
+
+def all_volunteer_names(approved, inflight, arrived):
+    names = set(approved) | set(inflight) | set(arrived)
+    # 历史上被核定过、当前核准为 0(如核定为零/全部时段改归他人)的收款人也要出现
+    for rid, in DB.execute("SELECT DISTINCT receipt_id FROM adjudications"):
+        entries, _ = effective_entries(rid)
+        names.update(e["volunteer"] for e in entries)
+    return sorted(names)
+
+
+def op_volunteer_ledger(name=None):
+    approved = approved_minutes_by_volunteer()
+    inflight, arrived = payment_totals()
+    if name is not None:
+        if name not in all_volunteer_names(approved, inflight, arrived):
+            raise ApiError(404, "volunteer_not_found",
+                           f"志愿者 {name} 没有任何核定/付款记录")
+        return 200, volunteer_ledger_row(name, approved, inflight, arrived)
+    rows = [volunteer_ledger_row(v, approved, inflight, arrived)
+            for v in all_volunteer_names(approved, inflight, arrived)]
+    return 200, {"volunteers": rows,
+                 "note": "核准=各回执当前核定分钟并集; 可出单=无在途且(核准−已到账)>0; "
+                         "待抵扣=已到账超出当前核准、留在本人名下的部分"}
+
+
+def basis_for(volunteer):
+    """出单当时该收款人的核定依据: 每张回执当前生效的人员与时段。"""
+    out = []
+    for r in DB.execute("SELECT id FROM receipts ORDER BY id"):
+        rid = r["id"]
+        entries, unparsable = effective_entries(rid)
+        mine = next((e for e in entries if e["volunteer"] == volunteer), None)
+        if not mine:
+            continue
+        adj = DB.execute("SELECT status,version FROM adjudications WHERE receipt_id=?",
+                         (rid,)).fetchone()
+        minutes = 0
+        for iv in mine["intervals"]:
+            minutes += iv["end_min"] - iv["start_min"]
+        out.append({"receipt_id": rid,
+                    "adjudication_status": adj["status"] if adj else "default",
+                    "adjudication_version": adj["version"] if adj else 0,
+                    "volunteer": volunteer,
+                    "intervals": mine["intervals"],
+                    "receipt_minutes_before_cross_receipt_union": minutes,
+                    "unparseable_items_ignored": unparsable})
+    return out
+
+
+def op_create_payment_batch(body):
+    """财务用自定批次号和志愿者名单申请付款; 任一人不能出单则整批拒绝(不产生任何行)。"""
+    batch_no = req_str(body, "batch_no")
+    raw = body.get("volunteers")
+    if not isinstance(raw, list) or not raw or not all(
+            isinstance(x, str) and x.strip() for x in raw):
+        raise ApiError(400, "bad_volunteers", "volunteers 必须是非空字符串数组")
+    roster = list(dict.fromkeys(x.strip() for x in raw))
+    with tx():
+        existing = DB.execute("SELECT * FROM payment_batches WHERE batch_no=?",
+                              (batch_no,)).fetchone()
+        if existing:
+            old_roster = json.loads(existing["roster_json"])
+            if old_roster != roster:
+                raise ApiError(409, "batch_no_conflict",
+                               "批次号已存在且名单不同; 相同批次号与相同名单重送可取回原单",
+                               {"batch_no": batch_no, "existing_roster": old_roster,
+                                "submitted_roster": roster})
+            bid = existing["id"]
+            lines = DB.execute("SELECT * FROM payment_lines WHERE batch_id=? ORDER BY line_no",
+                               (bid,)).fetchall()
+            return 200, {"idempotent": True, "batch": batch_view(bid, existing, lines),
+                         "message": "相同批次号与相同名单重送, 取回原付款单"}
+        approved = approved_minutes_by_volunteer()
+        inflight, arrived = payment_totals()
+        rejected = []
+        for v in roster:
+            row = volunteer_ledger_row(v, approved, inflight, arrived)
+            if row["has_in_flight"]:
+                rejected.append({"volunteer": v, "reason": "in_flight",
+                                 "detail": "该志愿者有在途指令, 不能再为其出单",
+                                 "in_flight_minutes": row["in_flight_minutes"]})
+            elif row["now_payable_minutes"] <= 0:
+                rejected.append({"volunteer": v, "reason": "non_positive_instruction",
+                                 "detail": "指令分钟=当前核准−已到账, 必须为正",
+                                 "approved_minutes": row["approved_minutes"],
+                                 "arrived_minutes": row["arrived_minutes"],
+                                 "pending_offset_minutes": row["pending_offset_minutes"]})
+        if rejected:
+            raise ApiError(409, "batch_rejected",
+                           "名单中有人不能出单, 整批拒绝(未生成任何付款行)",
+                           {"batch_no": batch_no, "rejected": rejected})
+        seq = log_event("payment_batch_created", {"batch_no": batch_no, "roster": roster})
+        ts = now()
+        cur = DB.execute(
+            "INSERT INTO payment_batches(batch_no,roster_json,created_seq,created_at)"
+            " VALUES(?,?,?,?)", (batch_no, json.dumps(roster, ensure_ascii=False), seq, ts))
+        bid = cur.lastrowid
+        made = []
+        for line_no, v in enumerate(roster, start=1):
+            instructed = len(approved[v]) - arrived.get(v, 0)
+            baseline = arrived.get(v, 0)
+            basis = basis_for(v)
+            lcur = DB.execute(
+                "INSERT INTO payment_lines(batch_id,line_no,volunteer,instructed_minutes,"
+                "arrived_baseline_minutes,basis_json,result,created_seq,created_at)"
+                " VALUES(?,?,?,?,?,?,'in_flight',?,?)",
+                (bid, line_no, v, instructed, baseline,
+                 json.dumps(basis, ensure_ascii=False), seq, ts))
+            made.append({"line_no": line_no, "line_id": lcur.lastrowid,
+                         "volunteer": v, "instructed_minutes": instructed})
+    return 201, {"idempotent": False, "batch_no": batch_no, "seq": seq,
+                 "batch": op_get_payment_batch(batch_no)[1], "lines": made}
+
+
+def line_view(ln):
+    return {
+        "line_id": ln["id"], "line_no": ln["line_no"],
+        "volunteer": ln["volunteer"],
+        "instructed_minutes": ln["instructed_minutes"],
+        "arrived_baseline_minutes": ln["arrived_baseline_minutes"],
+        "result": ln["result"],
+        "result_seq": ln["result_seq"], "result_at": ln["result_at"],
+        "created_seq": ln["created_seq"], "created_at": ln["created_at"],
+        "basis": json.loads(ln["basis_json"]),
+    }
+
+
+def batch_view(bid, b=None, lines=None):
+    if b is None:
+        b = DB.execute("SELECT * FROM payment_batches WHERE id=?", (bid,)).fetchone()
+    if lines is None:
+        lines = DB.execute("SELECT * FROM payment_lines WHERE batch_id=? ORDER BY line_no",
+                           (bid,)).fetchall()
+    line_views = [line_view(x) for x in lines]
+    settled = all(x["result"] != "in_flight" for x in lines)
+    return {
+        "batch_id": bid, "batch_no": b["batch_no"],
+        "roster": json.loads(b["roster_json"]),
+        "status": "settled" if settled else "in_flight",
+        "created_seq": b["created_seq"], "created_at": b["created_at"],
+        "line_count": len(line_views),
+        "lines": line_views,
+    }
+
+
+def _get_batch_or_error(batch_no):
+    b = DB.execute("SELECT * FROM payment_batches WHERE batch_no=?", (batch_no,)).fetchone()
+    if not b:
+        raise ApiError(404, "batch_not_found", f"付款批次 {batch_no} 不存在")
+    lines = DB.execute("SELECT * FROM payment_lines WHERE batch_id=? ORDER BY line_no",
+                       (b["id"],)).fetchall()
+    return b, lines
+
+
+def op_get_payment_batch(batch_no):
+    b, lines = _get_batch_or_error(batch_no)
+    return 200, batch_view(b["id"], b, lines)
+
+
+def op_list_payment_batches():
+    rows = DB.execute("SELECT * FROM payment_batches ORDER BY id").fetchall()
+    return 200, {"batches": [batch_view(b["id"], b, DB.execute(
+        "SELECT * FROM payment_lines WHERE batch_id=? ORDER BY line_no", (b["id"],)).fetchall())
+        for b in rows]}
+
+
+def _apply_line_result(ln, result, by, note):
+    """单行到账/拒付回报: 重复同结果幂等; 已定结果不可改报。返回 (view, applied, seq?)。"""
+    if result not in PAY_RESULTS:
+        raise ApiError(400, "bad_result", "result 只能是 arrived 或 rejected")
+    if ln["result"] != "in_flight":
+        if ln["result"] == result:
+            return line_view(ln), False, None
+        raise ApiError(409, "result_locked",
+                       "该行结果已确定, 不能改报(同一行重复报相同结果只生效一次)",
+                       {"line_id": ln["id"], "existing": ln["result"], "submitted": result})
+    seq = log_event("payment_line_result", {
+        "line_id": ln["id"], "line_no": ln["line_no"],
+        "batch_id": ln["batch_id"], "volunteer": ln["volunteer"],
+        "instructed_minutes": ln["instructed_minutes"], "result": result,
+        "by": by, "note": note,
+        "note2": ("到账按原指令的收款人与分钟确认" if result == "arrived"
+                 else "拒付解除在途占用, 下次出单按最新核定重算")})
+    ts = now()
+    DB.execute("UPDATE payment_lines SET result=?, result_seq=?, result_at=? WHERE id=?",
+               (result, seq, ts, ln["id"]))
+    DB.execute("INSERT INTO payment_reports(line_id,result,seq,created_at) VALUES(?,?,?,?)",
+               (ln["id"], result, seq, ts))
+    return line_view(DB.execute("SELECT * FROM payment_lines WHERE id=?",
+                                (ln["id"],)).fetchone()), True, seq
+
+
+def op_report_line_result(line_id, body):
+    body = body or {}
+    result = req_str(body, "result")
+    by = req_str(body, "by")
+    note = body.get("note")
+    note = note.strip() if isinstance(note, str) and note.strip() else None
+    with tx():
+        ln = DB.execute("SELECT * FROM payment_lines WHERE id=?", (line_id,)).fetchone()
+        if not ln:
+            raise ApiError(404, "line_not_found", f"付款行 {line_id} 不存在")
+        view, applied, seq = _apply_line_result(ln, result, by, note)
+        batch = DB.execute("SELECT * FROM payment_batches WHERE id=?", (ln["batch_id"],)).fetchone()
+    return 200, {"applied": applied, "seq": seq, "line": view,
+                 "batch_no": batch["batch_no"],
+                 "message": "重复同结果回报, 未重复生效" if not applied else "结果已生效"}
+
+
+def op_report_batch_results(batch_no, body):
+    """同一批可分次乱序回报: 按行号(或行 id)逐条到账/拒付。"""
+    body = body or {}
+    by = req_str(body, "by")
+    reports = body.get("reports")
+    if not isinstance(reports, list) or not reports:
+        raise ApiError(400, "bad_reports", "reports 必须是非空数组")
+    with tx():
+        b, lines = _get_batch_or_error(batch_no)
+        by_id = {x["id"]: x for x in lines}
+        by_no = {x["line_no"]: x for x in lines}
+        applied, idempotent, errors = [], [], []
+        for idx, rp in enumerate(reports):
+            if not isinstance(rp, dict):
+                raise ApiError(400, "bad_report", f"reports[{idx}] 必须是对象")
+            result = rp.get("result")
+            if not isinstance(result, str) or result not in PAY_RESULTS:
+                raise ApiError(400, "bad_result",
+                               f"reports[{idx}].result 必须是 arrived 或 rejected")
+            if "line_no" in rp:
+                ln = by_no.get(rp["line_no"])
+                where = f"line_no={rp['line_no']}"
+            elif "line_id" in rp:
+                ln = by_id.get(rp["line_id"])
+                where = f"line_id={rp['line_id']}"
+            else:
+                raise ApiError(400, "bad_report",
+                               f"reports[{idx}] 必须给出 line_no 或 line_id")
+            if ln is None:
+                raise ApiError(404, "line_not_found",
+                               f"批次 {batch_no} 中不存在 {where}")
+            note = rp.get("note")
+            note = note.strip() if isinstance(note, str) and note.strip() else None
+            view, ok, seq = _apply_line_result(ln, result, by, note)
+            (applied if ok else idempotent).append(
+                {"line_no": view["line_no"], "line_id": view["line_id"],
+                 "volunteer": view["volunteer"], "result": view["result"], "seq": seq})
+        out_lines = DB.execute("SELECT * FROM payment_lines WHERE batch_id=? ORDER BY line_no",
+                               (b["id"],)).fetchall()
+        view = batch_view(b["id"], b, out_lines)
+    return 200, {"batch_no": batch_no, "applied": applied, "idempotent": idempotent,
+                 "batch": view}
+
+
 # ---------------------------------------------------------------- 路由
 
 def route(method, url, body):
@@ -1256,7 +1814,14 @@ def route(method, url, body):
             "POST /reservations/{booking_no}/checkin",
             "POST /reservations/{booking_no}/stations/{order}/checkin",
             "GET /schedule (馆务排班; 别名 /roster /arrangements /bookings)",
-            "GET /museum", "POST /museum/close", "GET /events?since="]}
+            "GET /museum", "POST /museum/close", "GET /events?since=",
+            "POST /receipts/{id}/adjudication (馆务核定/更正, 关馆后可用; 别名 /settlements)",
+            "GET /receipts/{id}/adjudication", "GET /adjudications",
+            "POST /payments/batches (财务出单 {batch_no,volunteers})",
+            "GET /payments/batches", "GET /payments/batches/{batch_no}",
+            "POST /payments/lines/{line_id}/result (单行到账/拒付回报)",
+            "POST /payments/batches/{batch_no}/results (批量分次乱序回报)",
+            "GET /payments/volunteers/{name}/ledger", "GET /payments/ledger"]}
     if method == "GET" and p == "/health":
         return 200, {"ok": True}
     if method == "GET" and p == "/museum":
@@ -1334,6 +1899,41 @@ def route(method, url, body):
     m = re.fullmatch(r"/receipts/(\d+)", p)
     if m and method == "GET":
         return 200, get_receipt(int(m.group(1)))
+
+    # ------------------------------------------------ 闭馆后核定与付款对账
+    if method == "GET" and p == "/adjudications":
+        ids = [r["id"] for r in DB.execute("SELECT id FROM receipts ORDER BY id")]
+        only_corrected = q.get("status", ["all"])[0] == "adjudicated"
+        views = [adjudication_view(i) for i in ids]
+        if only_corrected:
+            views = [v for v in views if v["current"]["mode"] == "adjudicated"]
+        return 200, {"adjudications": views}
+    m = re.fullmatch(r"/receipts/(\d+)/(?:adjudication|settlement|adjudications|settlements)", p)
+    if m:
+        rid = int(m.group(1))
+        if method == "GET":
+            return 200, adjudication_view(rid)
+        if method == "POST":
+            return op_adjudicate(rid, body)
+    if method == "POST" and p in ("/payments/batches", "/payment-batches", "/payments"):
+        return op_create_payment_batch(body)
+    if method == "GET" and p in ("/payments/batches", "/payment-batches"):
+        return op_list_payment_batches()
+    if method == "GET" and p in ("/payments/ledger", "/payments/volunteers"):
+        return op_volunteer_ledger()
+    m = re.fullmatch(r"/payments/volunteers/([^/]+)/ledger", p)
+    if m and method == "GET":
+        return op_volunteer_ledger(m.group(1))
+    m = re.fullmatch(r"/payments/batches/([^/]+)/results", p)
+    if m and method == "POST":
+        return op_report_batch_results(m.group(1), body)
+    m = re.fullmatch(r"/payments/batches/([^/]+)", p)
+    if m and method == "GET":
+        return op_get_payment_batch(m.group(1))
+    m = re.fullmatch(r"/payments/lines/(\d+)/result", p)
+    if m and method == "POST":
+        return op_report_line_result(int(m.group(1)), body)
+
     m = re.fullmatch(r"/volunteers/([^/]+)/capabilities", p)
     if m and method == "GET":
         return op_capabilities(m.group(1))
